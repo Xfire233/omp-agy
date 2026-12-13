@@ -44,3 +44,8 @@ test('unsupported trusted payload fails explicitly instead of hiding prior effec
   const message = result([], details([{ type: 'unknown-future-block' }]));
   expect(() => encodeHostToolResult(message, source)).toThrow('outside the supported result schema');
 });
+
+test('new host media cannot be treated as images or replaced with retained raw details', () => {
+  const message = result([{ type: 'audio', data: 'AA==', mimeType: 'audio/wav' }], details([]));
+  for (const origin of [undefined, source]) expect(() => encodeHostToolResult(message, origin)).toThrow('Unsupported OMP tool result media');
+});

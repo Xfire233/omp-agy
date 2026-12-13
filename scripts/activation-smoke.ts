@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeSmokeRoot } from "./smoke-cleanup.ts";
 import { Host, redact } from "./acceptance.ts";
 import { assessCleanupReceipts, observeLinuxCleanup } from "./cleanup-receipts.ts";
 
@@ -17,15 +17,24 @@ function assert(value: unknown, message: string): asserts value { if (!value) th
 async function rows(path: string): Promise<Row[]> {
   return (await readFile(path, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Row);
 }
+function producerCounts(events: Row[]) {
+  const counts = { acp: 0, usage: 0 };
+  for (const row of events) {
+    if (row.kind !== "wsl_spawn") continue;
+    if (row.producer === "acp") counts.acp++;
+    if (row.producer === "usage") counts.usage++;
+  }
+  return counts;
+}
 function environment(root: string, startup: boolean, audit: string, cleanup: string): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (!value || /(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH_BROKER|AUTH_GATEWAY)/i.test(key) || /^(?:OMP_PROFILE|PI_PROFILE|PI_CODING_AGENT_DIR|PI_CODING_AGENT_SESSION_DIR|PI_CONFIG_DIR|PI_PROJECT_DIR|OMP_AGY_.*|CLAUDE_CONFIG_DIR|CODEX_HOME|GEMINI_CLI_HOME|XDG_.*)$/i.test(key)) continue;
-    env[key] = value;
+  for (const key of ["PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"]) {
+    const value = process.env[key]; if (value) env[key] = value;
   }
   const home = join(root, "home");
   return { ...env, HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"),
     PI_CODING_AGENT_DIR: join(root, "agent"), PI_CODING_AGENT_SESSION_DIR: join(root, "sessions"),
+    OMP_DAEMON_DIR: join(root, "daemon"), OMP_DAEMON_IDLE_GRACE_MS: "100",
     OMP_AGY_PROFILE: "custom-clean", ...(startup ? { OMP_AGY_DISCOVERY: "startup" } : {}),
     OMP_AGY_ACTIVATION_AUDIT_PATH: audit, OMP_AGY_CLEANUP_AUDIT_PATH: cleanup, NO_COLOR: "1" };
 }
@@ -35,7 +44,6 @@ async function run(startup: boolean, out: string, executable: string, modelId: s
   const project = join(root, "project"); const agent = join(root, "agent");
   const audit = join(root, "activation.jsonl"); const cleanup = join(root, "cleanup.jsonl");
   const host = new Host(join(out, `${name}-trace.jsonl`), [root, process.env.USERPROFILE ?? "", process.env.HOME ?? ""], 240_000);
-  host.cleanupCommandsAvailable = false;
   const report: Row = { scenario: name, classification: "failed", discoveryEnvironment: startup ? "startup" : "unset (production ondemand default)", trace: `${name}-trace.jsonl` };
   const onInterrupt = () => { report.interrupted = true; void host.close(); };
   process.once("SIGINT", onInterrupt); process.once("SIGTERM", onInterrupt);
@@ -46,20 +54,21 @@ async function run(startup: boolean, out: string, executable: string, modelId: s
     await writeFile(config, "retry:\n  enabled: false\ncompaction:\n  enabled: false\n");
     // Uncallable static catalog metadata for SDK child preparation only.
     await writeFile(join(agent, "models.yml"), Bun.YAML.stringify({ providers: {
-      [routingProvider]: { baseUrl: "https://activation-routing.invalid/v1", api: "openai-responses", models: [{ id: routingModel }] },
+      [routingProvider]: { baseUrl: "https://activation-routing.invalid/v1", api: "openai-responses", auth: "none", models: [{ id: routingModel }] },
     } }));
     const marker = `ACTIVATION_${crypto.randomUUID().replaceAll("-", "")}`;
-    const file = `activation-${marker}.txt`;
+    const file = "probe.txt"; // Never reveal the expected answer in the prompt.
     await writeFile(join(project, file), marker + "\n");
     const args = ["--mode", "rpc-ui", "--no-title", "--no-prewalk", "--session-dir", join(root, "sessions"), "--config", config,
-      "-e", join(repository, "scripts", "activation-audit-extension.ts")];
-    if (startup) args.push("--model", `omp-agy/${modelId}`);
+      "--no-extensions", "--no-skills", "--no-context-files", "--tools=read", "-e", join(repository, "scripts", "activation-audit-extension.ts"),
+      "--model", startup ? `omp-agy/${modelId}` : `${routingProvider}/${routingModel}`];
     await host.start(executable, project, environment(root, startup, audit, cleanup), args);
     await host.request({ type: "set_cache_warming", mode: "off" });
     await host.request({ type: "set_auto_compaction", enabled: false });
     await host.request({ type: "set_auto_retry", enabled: false });
     const initial = await rows(audit);
     assert(initial.some(row => row.kind === "factory_bind"), "Production wrapper did not load; refusing to submit any slash command");
+    await host.requireExtensionCommands(["agy-status", "agy-stop", "agy", "activation-child"]);
     host.cleanupCommandsAvailable = true;
     const initialStatus = await host.status();
     const startupDiagnostics = host.ui.filter(frame => /D04/.test(String(frame.message)));
@@ -74,15 +83,20 @@ async function run(startup: boolean, out: string, executable: string, modelId: s
     }
     const selected = await host.request({ type: "get_state" });
     const afterSelection = await host.status();
-    report.selection = { state: selected, status: afterSelection, observations: await rows(audit) };
+    const selection = await rows(audit);
+    report.selection = { state: selected, status: afterSelection, observations: selection };
     assert(selected.model?.provider === "omp-agy" && selected.model.id === modelId, "Exact live AGY model was not selected");
     assert(host.events.every(event => event.type !== "agent_start"), "Model selection invoked generation");
     assert(Number(afterSelection?.providerInvocations ?? 0) === 0, "Model selection invoked the AGY provider");
-    assert((await rows(audit)).filter(row => row.kind === "wsl_spawn" && row.bootstrap === true).length === 1, "Selection did not use exactly one actual WSL bootstrap");
+    assert(producerCounts(selection).acp === 1, "Selection did not launch exactly one ACP producer");
     for (let index = 0; index < 2; index++) await host.prompt(`/activation-child ${routingProvider}/${routingModel}`);
-    const children = (await rows(audit)).filter(row => row.kind === "prepared_child");
+    const prepared = await rows(audit);
+    const children = prepared.filter(row => row.kind === "prepared_child");
     report.preparedChildren = children;
-    assert(children.length === 2 && children.every(row => row.provider === routingProvider && row.modelId === routingModel && row.promptSubmitted === false && row.wslSpawnsBefore === row.wslSpawnsAfter && row.boundProductionFactories === 1), "Prepared non-AGY child rediscovered or did not bind its own production factory");
+    assert(producerCounts(prepared).acp === 1 && children.length === 2 && children.every(row =>
+      row.provider === routingProvider && row.modelId === routingModel && row.promptSubmitted === false &&
+      row.acpStartsBefore === 1 && row.acpStartsAfter === 1 && row.boundProductionFactories === 1),
+      "Prepared non-AGY child rediscovered or did not bind its own production factory");
     assert(host.events.every(event => event.type !== "agent_start"), "Prepared child generated a response");
     if (!startup) {
       const terminal = await host.prompt(`Use the OMP read tool exactly once to read ${file}. Do not use any other tool, edit anything, or delegate. Return only the exact marker from that file.`);
@@ -90,8 +104,11 @@ async function run(startup: boolean, out: string, executable: string, modelId: s
       const status = await host.status();
       if (typeof status?.generation === "string") activeGenerations.push(status.generation);
       const text = await host.text();
-      report.roundtrip = { terminal, status, text, tools: host.toolResults, eventCounts: { agentStart: host.events.filter(event => event.type === "agent_start").length }, markerMatched: text.includes(marker) };
-      assert(terminal.status === "completed" && text.includes(marker), "Changed-runtime AGY response did not return the file marker");
+      const agentStart = host.events.filter(event => event.type === "agent_start").length;
+      const markerMatched = text.trim() === marker;
+      report.roundtrip = { terminal, status, text, tools: host.toolResults, eventCounts: { agentStart }, markerMatched };
+      assert(terminal.status === "completed" && markerMatched && agentStart === 1, "Expected one completed AGY task returning only the file marker");
+      assert(status?.model === modelId && status.pending === 0 && status.delivered === 1 && status.rebuilds === 0, "Expected one delivered MCP result and no pending work or rebuild");
       assert(host.toolResults.length === 1 && host.toolResults[0]?.toolName === "read" && host.toolResults[0]?.isError !== true, "Changed-runtime AGY did not complete exactly one successful OMP read");
       assert(activeGenerations.length > 0, "Conversation generation identity was not retained");
     }
@@ -100,6 +117,10 @@ async function run(startup: boolean, out: string, executable: string, modelId: s
   finally {
     await host.close();
     process.removeListener("SIGINT", onInterrupt); process.removeListener("SIGTERM", onInterrupt);
+    report.ompVersion = host.ompVersion;
+    report.exitCode = host.exitCode;
+    if (host.exitCode !== 0) report.classification = "failed";
+    if (host.cleanupIssue) { report.cleanupError = host.cleanupIssue; report.classification = "failed"; }
     report.shutdown = host.shutdownEvidence;
     try {
       const receipts = await rows(cleanup);
@@ -112,9 +133,15 @@ async function run(startup: boolean, out: string, executable: string, modelId: s
       await writeFile(join(out, `${name}-linux-physical-cleanup.json`), JSON.stringify(redact(physical, host.roots), null, 2) + "\n");
       if (!physical.confirmed) report.classification = "failed";
       const observations = await rows(audit);
+      const producers = producerCounts(observations);
+      report.producers = producers;
+      if (producers.acp !== (startup ? 1 : 2)) {
+        report.error ??= `Unexpected ACP producer count: ${producers.acp}`;
+        report.classification = "failed";
+      }
       await writeFile(join(out, `${name}-activation.jsonl`), observations.map(row => JSON.stringify(redact(row, host.roots))).join("\n") + "\n");
     } catch (error) { report.receiptError = String(error); report.classification = "failed"; }
-    try { await removeWithRetries(root); report.temporaryFilesRemoved = true; }
+    try { await removeSmokeRoot(root); report.temporaryFilesRemoved = true; }
     catch (error) { report.temporaryFilesRemoved = false; report.cleanupError = String(error); report.classification = "failed"; }
   }
   const redacted = redact(report, host.roots) as Row;
@@ -127,7 +154,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     assert(["--out", "--omp", "--model"].includes(argv[index]!), `Unknown argument ${argv[index]}`);
     assert(argv[index + 1], `Missing argument value ${argv[index]}`); options.set(argv[index]!, argv[index + 1]!);
   }
-  const out = resolve(options.get("--out") ?? ".acceptance/activation-smoke");
+  const out = resolve(options.get("--out") ?? join(".acceptance", `activation-${Date.now()}`));
   const executable = options.get("--omp") ?? Bun.which("omp.exe") ?? Bun.which("omp"); assert(executable, "Actual OMP executable unavailable");
   const model = options.get("--model") ?? "gemini-4-argon"; // Both paths require fresh live verification.
   await mkdir(out, { recursive: true });

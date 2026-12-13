@@ -39,6 +39,7 @@ interface ImageProjectionSource {
   offset: number;
   blockCount: number;
   messageKey: string;
+  lastText: string | undefined;
 }
 
 export interface HostContextImageMessage {
@@ -70,6 +71,23 @@ const imageIdentity = (block: ImageContent): string => canonical({ mimeType: blo
 
 // Pinned OMP count-clamp fallback for a message whose images were its entire content.
 const IMAGE_OMISSION_KEY = canonical({ type: "text", text: "[image omitted: provider image limit]" });
+
+// With surviving blocks, older hosts leave them alone; 19.x appends one
+// count per affected message. With one extra block, a legacy leading reminder
+// plus literal omission text can look like a counted projection. Never strip
+// the final captured text if the preceding block cannot account for it.
+function projectionEnd(content: Exclude<Message["content"], string>, retained: number, drops: number, trailingText: string | undefined): number {
+  const end = content.length;
+  if (!drops || !retained || end <= retained) return end;
+  const last = content[end - 1];
+  if (last?.type !== "text" || last.text !== `[${drops} image${drops === 1 ? "" : "s"} omitted: provider image limit]`
+    || Object.keys(last).length !== 2) return end;
+  if (end === retained + 1 && trailingText === last.text) {
+    const previous = content[end - 2];
+    if (previous?.type !== "text" || previous.text !== trailingText) return end;
+  }
+  return end - 1;
+}
 
 export class ContextLedger {
   private prefix: string[] = [];
@@ -129,7 +147,10 @@ export class ContextLedger {
         ? [{ index, key: imageIdentity(block) }] : []);
       if (images.length) {
         const blockCount = content.length;
-        const key = messageKey({ ...message, content: content.filter(block => block.type !== "image") } as Message);
+        const nonImages = content.filter(block => block.type !== "image");
+        const last = nonImages[nonImages.length - 1];
+        const lastText = last?.type === "text" ? last.text : undefined;
+        const key = messageKey({ ...message, content: nonImages } as Message);
         // convertToLlm caches object-spread copies. Keep their shared attestation
         // current as the host appends images, without retaining any image bytes.
         // Retain source text/header identity too, so a stale converted copy
@@ -138,9 +159,10 @@ export class ContextLedger {
           previous.capture = capture;
           previous.images = images; previous.total = total; previous.offset = offset;
           previous.blockCount = blockCount; previous.messageKey = key;
+          previous.lastText = lastText;
         }
         else {
-          const source: ImageProjectionSource = { capture, images, total, offset, blockCount, messageKey: key };
+          const source: ImageProjectionSource = { capture, images, total, offset, blockCount, messageKey: key, lastText };
           this.imageSources.set(message, source);
           Object.defineProperty(message, this.imageSource, { value: source, enumerable: true, configurable: true });
         }
@@ -166,11 +188,15 @@ export class ContextLedger {
     const drops = Math.min(source.images.length, Math.max(0, source.total - this.imageBudget - source.offset));
     // OMP may prepend its date/CWD reminder after clamping. Keep that actual
     // leading block in the equality key; never hide additions or edits to it.
-    const leading = message.content.length - (source.blockCount - drops);
+    const retained = source.blockCount - drops;
+    const trailingText = drops === source.images.length || source.images[source.images.length - 1]!.index < source.blockCount - 1
+      ? source.texts[source.texts.length - 1] : undefined;
+    const end = projectionEnd(message.content, retained, drops, trailingText);
+    const leading = end - retained;
     const first = message.content[0];
     if (leading < 0 || leading > 1 || (leading === 1 && first?.type !== "text")) return;
     let nextImage = drops, nextText = 0;
-    for (let position = leading; position < message.content.length; position++) {
+    for (let position = leading; position < end; position++) {
       const block = message.content[position]!;
       const expected = source.images[nextImage];
       if (expected?.index === position - leading + drops) {
@@ -203,14 +229,18 @@ export class ContextLedger {
     // Byte clamps/transcodes/other rewrites stay conservative unless separately
     // attested; no missing image is accepted merely because it is missing.
     const drops = Math.min(source.images.length, Math.max(0, source.total - this.imageBudget - source.offset));
-    const omitted = drops === source.blockCount;
+    const retained = source.blockCount - drops;
+    const omitted = retained === 0;
+    const trailingText = drops === source.images.length || source.images[source.images.length - 1]!.index < source.blockCount - 1
+      ? source.lastText : undefined;
+    const end = projectionEnd(message.content, retained, drops, trailingText);
     // OMP can prepend a date/CWD block after clamping. Allow that shape but
     // retain the actual leading text in the key, including after full eviction.
-    const leading = message.content.length - (omitted ? 1 : source.blockCount - drops);
+    const leading = end - (omitted ? 1 : retained);
     if (leading < 0 || leading > 1 || (leading === 1 && message.content[0]?.type !== "text")) return messageKey(message);
     if (omitted && canonical(message.content[leading]) !== IMAGE_OMISSION_KEY) return messageKey(message);
     let nextImage = drops;
-    for (let index = leading; !omitted && index < message.content.length; index++) {
+    for (let index = leading; !omitted && index < end; index++) {
       const block = message.content[index]!;
       const expected = source.images[nextImage];
       if (expected?.index === index - leading + drops) {
@@ -219,7 +249,7 @@ export class ContextLedger {
       } else if (block.type === "image") return messageKey(message);
     }
     if (!omitted && nextImage !== source.images.length) return messageKey(message);
-    const content = omitted ? message.content.slice(0, leading) : message.content.filter(block => block.type !== "image");
+    const content = omitted ? message.content.slice(0, leading) : message.content.filter((block, index) => index < end && block.type !== "image");
     return canonical({ message: semanticMessage({ ...message, content } as Message), sourceMessage: source.messageKey, sourceImages: source.images });
   }
 

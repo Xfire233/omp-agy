@@ -121,8 +121,6 @@ export class Agent {
         if (update) { yield update; continue; }
         const call = controller.takeNext();
         if (call) {
-          controller.guardToolHandoff();
-          if (controller.failure) throw controller.failure;
           if (this.executeTool) void this.runTool(call, this.executeTool, turn.abort.signal);
           yield { type: "tool_call", call };
           continue;

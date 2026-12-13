@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import * as acp from "@agentclientprotocol/sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { AssistantMessage, Context, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
-import { createBridge, type PendingCall } from "../../src/bridge.ts";
+import type { AssistantMessage, Context, Model, SimpleStreamOptions, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { createBridge, type BridgeSnapshot, type PendingCall } from "../../src/bridge.ts";
 import { readConfig } from "../../src/config.ts";
 import { SessionController } from "../../src/controller.ts";
 import { ProviderRuntime, type SteeringQuarantineRecord } from "../../src/provider.ts";
 
 export const initial: UserMessage = { role: "user", content: "controlled boundary owner", timestamp: 0 };
-export const boundary: UserMessage = { role: "user", content: "steering while the original read is parked", timestamp: 1 };
+export const boundary = { role: "user", content: "steering while the original read is parked", steering: true, timestamp: 1 } satisfies UserMessage;
 const tools = [{ name: "read", description: "Controlled OMP read", parameters: {
   type: "object", properties: { index: { type: "integer" } }, required: ["index"], additionalProperties: false,
 } }];
@@ -17,7 +17,7 @@ const model: Model = { id: "controlled-boundary-model", name: "Controlled no-gen
   api: "omp-agy-acp", provider: "omp-agy", baseUrl: "acp://fixture", reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 400000, maxTokens: 8192 };
 export const sessionId = "boundary-steering-host";
-export const confirmationMs = 60_000;
+const confirmationMs = 60_000;
 
 interface Flight {
   promise: Promise<acp.PromptResponse>;
@@ -27,54 +27,58 @@ interface Flight {
 }
 interface BootstrapSeam {
   connection: acp.ClientConnection;
-  configOptions: acp.SessionConfigOption[];
   update(notification: acp.SessionNotification): void;
 }
 
-/** A failure watchdog, not a success delay. This integration uses live HTTP/ACP
- * streams and SDK timers: fake global time would also change transport behavior.
- * Success awaits actual activity; the watchdog proves the 60s receipt timer did not rescue us. */
+/** A watchdog, not a success delay: real HTTP and ACP activity advances each test. */
 export async function bounded<T>(work: Promise<T>, label: string): Promise<T> {
   const expired = Promise.withResolvers<never>();
-  const timer = setTimeout(() => expired.reject(new Error(`${label} did not finish before the receipt confirmation window`)), 2_000);
+  const timer = setTimeout(() => expired.reject(new Error(`${label} did not finish before the fixture watchdog`)), 2_000);
   try { return await Promise.race([work, expired.promise]); }
   finally { clearTimeout(timer); }
 }
 
-/** Shared by the regression and standalone smoke. Only bootstrap/process ownership
- * is substituted. ACP framing, controller/provider and authenticated HTTP MCP are real. */
-export function createBoundaryFixture() {
+/** Only bootstrap/process ownership is substituted. ACP framing, controller/provider and authenticated HTTP MCP are real. */
+export function createBoundaryFixture(catalogTools: Context["tools"] = tools) {
   const runtime = new ProviderRuntime({ ...readConfig({}), steeringConfirmationMs: confirmationMs });
   const records: SteeringQuarantineRecord[] = [];
   runtime.onUncertainSteering = record => { records.push(record); };
   const opened = Promise.withResolvers<SessionController>();
-  const received = [Promise.withResolvers<Flight>(), Promise.withResolvers<Flight>()];
+  const received = new Map<number, { promise: Promise<Flight>; resolve(flight: Flight): void }>();
   const flights: Flight[] = [];
   const rpcResults: Promise<unknown>[] = [];
   const completedIds: string[] = [];
   const dispatched: PendingCall[] = [];
+  const begins: { phase: SessionController["phase"]; activeFlights: number; bridge: BridgeSnapshot }[] = [];
+  const steeringAttempts: { phase: SessionController["phase"]; pendingCount: number }[] = [];
   let openings = 0;
   let controller: SessionController | undefined;
   let peer: acp.AgentConnection | undefined;
   let client: Client | undefined;
-  let sawNextQueuedAfterDelivery = false;
   const originalOpen = SessionController.open;
   SessionController.open = async (settings, catalog, callbacks = {}) => {
     openings++;
+    // Keep observations scoped to fixture controllers, not production classes.
     controller = Reflect.construct(SessionController, [settings, callbacks]) as SessionController;
     const live = controller;
     const seam = live as unknown as BootstrapSeam;
     live.sessionId = "controlled-boundary-acp";
     live.bridge = await createBridge({
       hostname: "127.0.0.1", sourceAddress: "127.0.0.1", tools: catalog,
-      onActivity() {
-        const state = live.bridge?.snapshot();
-        if (state?.deliveredCount === 1 && state.queuedCount > 0) sawNextQueuedAfterDelivery = true;
-        live.wake();
-      },
+      onActivity() { live.wake(); },
       onFatal(error) { void live.fail(error); },
     });
     // Observe actual methods, forwarding unchanged arguments and their real results.
+    const begin = live.begin.bind(live);
+    live.begin = prompt => {
+      begins.push({ phase: live.phase, activeFlights: live.activeFlights, bridge: live.bridge.snapshot() });
+      begin(prompt);
+    };
+    const steer = live.steer.bind(live);
+    live.steer = (prompt, receipt) => {
+      steeringAttempts.push({ phase: live.phase, pendingCount: live.bridge.pendingCount });
+      return steer(prompt, receipt);
+    };
     const complete = live.bridge.complete.bind(live.bridge);
     live.bridge.complete = async (id, result) => { completedIds.push(id); await complete(id, result); };
     const takeNext = live.bridge.takeNext.bind(live.bridge);
@@ -85,7 +89,7 @@ export function createBoundaryFixture() {
       .onRequest(acp.methods.agent.session.prompt, ({ params }) => {
         const flight: Flight = { ...Promise.withResolvers<acp.PromptResponse>(), prompt: params.prompt };
         flights.push(flight);
-        received[flights.length - 1]?.resolve(flight);
+        received.get(flights.length)?.resolve(flight);
         return flight.promise;
       })
       .onNotification(acp.methods.agent.session.cancel, () => {
@@ -95,10 +99,10 @@ export function createBoundaryFixture() {
     seam.connection = acp.client({ name: "controlled-boundary-host" })
       .onNotification(acp.methods.client.session.update, ({ params }) => seam.update(params))
       .connect(acp.ndJsonStream(toAgent.writable, toClient.readable));
-    seam.configOptions = [{ id: "model", category: "model", name: "Model", type: "select", currentValue: model.id,
-      options: [{ value: model.id, name: model.name }] }];
-    live.models = [{ id: model.id, name: model.name }];
-    live.selectedModel = model.id;
+    seam.update({ sessionId: live.sessionId, update: { sessionUpdate: "config_option_update", configOptions: [
+      { id: "model", category: "model", name: "Model", type: "select", currentValue: model.id,
+        options: [{ value: model.id, name: model.name }] },
+    ] } });
     live.runner = { evidence: { version: "1.5.10", workers: [] }, async stop() {
       return { status: "stopped", generation: "no-generation", workers: [], errors: [] };
     } } as unknown as SessionController["runner"];
@@ -137,32 +141,31 @@ export function createBoundaryFixture() {
     assert(call?.type === "toolCall", "Provider did not dispatch the expected real MCP call");
     return { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text }], isError: false, timestamp: 2 };
   }
-  function stream(messages: Context["messages"], signal?: AbortSignal) {
-    return runtime.stream(model, { messages, tools }, { sessionId, signal }).result();
+  function stream(messages: Context["messages"], signal?: AbortSignal, liveSteering?: SimpleStreamOptions["liveSteering"]) {
+    return runtime.stream(model, { messages, tools: catalogTools }, { sessionId, signal, liveSteering }).result();
   }
-  async function start(signal?: AbortSignal) {
-    const firstResponse = stream([initial]);
-    await bounded(received[0]!.promise, "Owner ACP prompt");
+  function waitForPrompt(number: number) {
+    const flight = flights[number - 1];
+    if (flight) return Promise.resolve(flight);
+    const waiter = received.get(number) ?? Promise.withResolvers<Flight>();
+    received.set(number, waiter);
+    return bounded(waiter.promise, `ACP prompt ${number}`);
+  }
+  async function start(liveSteering?: SimpleStreamOptions["liveSteering"]) {
+    const firstResponse = stream([initial], undefined, liveSteering);
+    const owner = await waitForPrompt(1);
     const original = call(1);
     const first = await bounded(firstResponse, "Original MCP handoff");
     assert.equal(first.stopReason, "toolUse");
     assert.deepEqual(dispatched.map(call => call.arguments), [{ index: 1 }]);
     const result = toolResult(first, "original actual OMP result");
-    const history = [initial, first, result, boundary];
-    const continuation = stream(history, signal);
-    const candidate = await bounded(received[1]!.promise, "Boundary ACP prompt");
-    await waitFor(live => live.bridge.deliveredCount === 1);
-    assert.deepEqual((await bounded(original, "Original HTTP result")).content, result.content);
-    assert.equal(controller!.hasCandidate, true);
-    assert.deepEqual(completedIds, [result.toolCallId]);
-    return { history, continuation, candidate, result };
+    return { owner, first, result, original };
   }
   return {
-    runtime, records, flights, completedIds, dispatched, start, stream, call, waitFor, toolResult,
+    runtime, records, flights, begins, steeringAttempts, completedIds, dispatched, start, stream, call, waitFor, toolResult, waitForPrompt,
     get openings() { return openings; },
     get controller() { return controller!; },
     get peer() { return peer!; },
-    get sawNextQueuedAfterDelivery() { return sawNextQueuedAfterDelivery; },
     async close() {
       try {
         await runtime.stop("Boundary steering fixture cleanup");

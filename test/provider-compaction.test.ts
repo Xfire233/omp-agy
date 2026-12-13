@@ -46,6 +46,7 @@ class ControlledController {
   begin() { this.beginCalls++; this.phase = "active"; if (this.beginFailure) throw new Error("Controlled ACP prompt failure"); this.events.push({ type: "text", text: this.answer }); }
   shiftEvent() { return this.events.shift(); }
   finishTurn() { this.phase = "idle"; }
+  wake() { this.version++; }
   async wait() { throw new Error("Unexpected wait in controlled compaction fixture"); }
   stop() {
     if (this.stopping) return this.stopping;
@@ -147,6 +148,8 @@ test("unconfirmed auxiliary cleanup blocks parent admission and cannot be report
   try {
     const first = await runtime.stream(model, { messages: [message("summary")] }, options()).result();
     expect(first.stopReason).toBe("error"); expect(first.errorMessage).toContain("cleanup_failed");
+    expect(runtime.snapshot().loginBlockers).toEqual([{ kind: "cleanup_failed" }]);
+    expect(() => runtime.assertLoginIdle()).toThrow(/cleanup.*not confirmed.*\/agy-reset/i);
     const next = await runtime.stream(model, { messages: [message("new interactive input")] }).result();
     expect(next.stopReason).toBe("error"); expect(next.errorMessage).toContain("cleanup_failed"); expect(open).toHaveBeenCalledTimes(1);
     await expect(runtime.stop("parent shutdown")).rejects.toThrow("cleanup_failed");
@@ -184,6 +187,26 @@ test("parent cancellation during auxiliary cleanup waits and cannot emit termina
     cleanup.resolve(); await stop;
     expect((await result).stopReason).toBe("aborted"); expect(controller.stopCalls).toBe(1);
     expect(runtime.snapshot().auxiliaryActivations).toBe(0);
+  } finally { cleanup.resolve(); await runtime.stop("fixture cleanup"); open.mockRestore(); }
+});
+
+test("an auxiliary arriving during explicit stop cannot revive an activation or block the next login", async () => {
+  const controller = new ControlledController("summary awaiting cleanup"); const cleanup = Promise.withResolvers<void>();
+  controller.cleanupGate = cleanup.promise;
+  const open = spyOn(SessionController, "open").mockResolvedValue(controller as unknown as SessionController);
+  const runtime = new ProviderRuntime(readConfig({}));
+  try {
+    const first = runtime.stream(model, { messages: [message("summary")] }, options()).result();
+    await controller.stopEntered.promise;
+    expect(runtime.snapshot().loginBlockers).toEqual([{ kind: "auxiliary_activations", count: 1 }]);
+    const stop = runtime.stop("Explicit /agy-stop");
+    const late = runtime.stream(model, { messages: [message("late summary")] }, options()).result();
+    cleanup.resolve(); await stop;
+    expect(await first).toMatchObject({ stopReason: "aborted" });
+    expect(runtime.snapshot()).toMatchObject({ loginBlockers: [], auxiliaryActivations: 0 });
+    expect(await runtime.withAccountLogin(async () => "login opened")).toBe("login opened");
+    expect(await late).toMatchObject({ stopReason: "error", errorMessage: expect.stringMatching(/cleanup.*in progress/i) });
+    expect(open).toHaveBeenCalledTimes(1);
   } finally { cleanup.resolve(); await runtime.stop("fixture cleanup"); open.mockRestore(); }
 });
 

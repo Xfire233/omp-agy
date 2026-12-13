@@ -37,6 +37,8 @@ function controlledClock() {
       }
       now = until;
     },
+    // Model I/O handled after the monotonic deadline while the timer callback is delayed.
+    elapseWithoutTimers(milliseconds: number) { now += milliseconds; },
     restore() { cancel.mockRestore(); schedule.mockRestore(); clock.mockRestore(); },
   };
 }
@@ -110,6 +112,38 @@ test("a silent older owner does not extend the bounded receipt deadline", async 
     await state.controller.stop(); expect(state.controller.phase).toBe("stopped");
   } finally { await state.close(); time.restore(); }
 });
+
+for (const proofAfterDeadline of [false, true]) {
+  test(`an MCP handoff cannot extend the current receipt deadline (${proofAfterDeadline ? "echo after deadline" : "timer fires"})`, async () => {
+    const time = controlledClock(); const state = fixture();
+    let accepted = 0; let unknown = 0; let dispatched = 0;
+    try {
+      state.controller.begin([{ type: "text", text: "owner" }]);
+      const receipt = state.controller.steer(replacement, { onReceived() { accepted++; }, onUncertain() { unknown++; } });
+      void receipt.catch(() => {});
+      time.advance(10); state.progress("agent_message_chunk"); // Idle deadline is now at t=30.
+      time.advance(5);
+      state.controller.bridge = { ...state.controller.bridge, pendingCount: 1, takeNext() { dispatched++; return undefined; } };
+      expect(state.controller.takeNext()).toBeUndefined();
+      expect(state.controller.hasCandidate).toBe(true);
+      expect(state.controller.failure).toBeUndefined();
+      expect(dispatched).toBe(0);
+      time.advance(10); state.progress("agent_thought_chunk");
+      state.controller.freezeReceiptForToolHandoff(); // Neither progress nor another observation resets the deadline.
+      time.advance(4);
+      expect(state.controller.hasCandidate).toBe(true);
+      if (proofAfterDeadline) {
+        time.elapseWithoutTimers(2);
+        state.seam.update({ sessionId: state.controller.sessionId,
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: String(message.content) } } });
+      } else time.advance(1);
+      await expect(receipt).rejects.toThrow("MCP tool handoff");
+      time.advance(100);
+      expect(accepted).toBe(0); expect(unknown).toBe(1); expect(dispatched).toBe(0);
+      expect(state.controller.counters).toMatchObject({ steeringUncertain: 1, steeringAccepted: 0 });
+    } finally { await state.close(); time.restore(); }
+  });
+}
 
 test("official acknowledgement clears the receipt timer without counting progress as acceptance", async () => {
   const time = controlledClock(); const state = fixture();

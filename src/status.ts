@@ -103,12 +103,12 @@ export function createStatusDisplay(
   function publish(value: string | undefined, rows?: string[]): void {
     if (!context) return;
     if (value !== text) {
-      context.ui.setStatus(STATUS_KEY, value);
+      context.ui.setStatus?.(STATUS_KEY, value);
       text = value;
     }
     const nextWidgetText = rows?.join("\n");
     if (nextWidgetText !== widgetText) {
-      context.ui.setWidget(QUOTA_WIDGET_KEY, rows);
+      context.ui.setWidget?.(QUOTA_WIDGET_KEY, rows);
       widgetText = nextWidgetText;
     }
   }
@@ -133,7 +133,7 @@ export function createStatusDisplay(
     const model = context.model;
     if (!context.hasUI || context.agent.kind !== "main" || !model || model.provider !== PROVIDER_ID) { paint(); return Promise.resolve(); }
     const time = now();
-    if (!request && time - lastAttempt >= QUOTA_FRESHNESS_MS) {
+    if (typeof context.ui.setWidget === "function" && !request && time - lastAttempt >= QUOTA_FRESHNESS_MS) {
       lastAttempt = time;
       const owner = new AbortController();
       request = owner;
@@ -167,9 +167,11 @@ export function createStatusDisplay(
   return {
     bind(ctx): void {
       dispose();
-      if (!ctx.hasUI || ctx.agent.kind !== "main") return;
+      if (!ctx.hasUI || ctx.agent?.kind !== "main" || (!ctx.ui.setStatus && !ctx.ui.setWidget)) return;
       context = ctx;
-      timer = ctx.setInterval(() => { void refresh(); }, 1000);
+      if (typeof ctx.setInterval === "function" && typeof ctx.clearTimer === "function") {
+        timer = ctx.setInterval(() => { void refresh(); }, 1000);
+      }
       void refresh();
     },
     refresh,

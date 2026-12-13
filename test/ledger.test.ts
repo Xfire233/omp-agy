@@ -17,6 +17,8 @@ const vision: Model = { id: "gemini-4-argon", name: "Image projection fixture", 
   api: "omp-agy-acp", provider: "omp-agy", baseUrl: "acp://fixture", reasoning: false, input: ["text", "image"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 400000, maxTokens: 8192 };
 const omission = { type: "text" as const, text: "[image omitted: provider image limit]" };
+const oneOmitted = { type: "text" as const, text: "[1 image omitted: provider image limit]" };
+const twoOmitted = { type: "text" as const, text: "[2 images omitted: provider image limit]" };
 type ImageRole = "user" | "developer" | "toolResult";
 const imageBlock = (id: number): ImageContent => ({ type: "image", mimeType: "image/png", data: Buffer.from(`image-${id}`).toString("base64") });
 function imageMessage(role: ImageRole, id: number, pure = false): Exclude<Message, AssistantMessage> {
@@ -113,7 +115,7 @@ describe("semantic context ledger", () => {
       expect(convertToLlm(history)[0]).toBe(first[0]);
       expect(ledger.compare(projected)).toEqual({ continuous: true, appended: [expect.objectContaining({ role: "toolResult", toolCallId: `read-${index}` })], acceptedObserved: 0 });
       expect(projected.flatMap(message => typeof message.content === "string" ? [] : message.content.filter(block => block.type === "image"))).toHaveLength(Math.min(index + 1, 5));
-      if (index >= 5) expect(projected[0]!.content).toEqual([{ type: "text", text: "Image 0" }]);
+      if (index >= 5) expect(projected[0]!.content).toEqual([{ type: "text", text: "Image 0" }, oneOmitted]);
       ledger.checkpoint(projected);
     }
     expect(history[0]!.content).toEqual([{ type: "text", text: "Image 0" }, imageBlock(0)]);
@@ -133,6 +135,10 @@ describe("semantic context ledger", () => {
     const visible = projected[0]!;
     if (visible.role !== "user" || typeof visible.content === "string") throw new Error("Expected the converted summary");
     const [summary, edge, firstImage, ...rest] = visible.content;
+    expect(rest[rest.length - 1]).toEqual(oneOmitted);
+    const legacy = visible.content.slice(0, -1);
+    expect(ledger.compare([{ ...visible, content: legacy }, projected[1]!]).continuous).toBe(true);
+    expect(ledger.compare([{ ...visible, content: [...legacy, twoOmitted] }, projected[1]!]).continuous).toBe(false);
     expect(ledger.compare([{ ...visible, content: [summary!, firstImage!, edge!, ...rest] }, projected[1]!]).continuous).toBe(false);
     expect(ledger.compare([{ ...visible, content: [summary!, { type: "text", text: "Edited edge" }, firstImage!, ...rest] }, projected[1]!]).continuous).toBe(false);
     expect(ledger.compare([{ ...visible, content: [summary!, edge!, ...rest] }, projected[1]!]).continuous).toBe(false);
@@ -188,18 +194,23 @@ describe("semantic context ledger", () => {
     const sourceText = { ...history[0]!, content: [{ type: "text" as const, text: "Original text must survive" }, imageBlock(0)] } as Message;
     expect(ledger.compare(hostProjection(ledger, [sourceText, ...history.slice(1)])).continuous).toBe(false);
   });
-  test("partial image eviction preserves retained bytes and never admits an omission block", () => {
+  test("partial image eviction accepts only retained bytes and an optional exact counted tail", () => {
     const ledger = new ContextLedger();
     const first: UserMessage = { role: "user", timestamp: 1, content: [imageBlock(0), imageBlock(1)] };
     const history: Message[] = [first];
     ledger.checkpoint(hostProjection(ledger, history));
     history.push(...Array.from({ length: 4 }, (_, index) => imageMessage("toolResult", index + 2, true)));
     const projected = hostProjection(ledger, history);
-    expect(projected[0]!.content).toEqual([imageBlock(1)]);
+    expect(projected[0]!.content).toEqual([imageBlock(1), oneOmitted]);
     expect(ledger.compare(projected).continuous).toBe(true);
+    expect(ledger.compare([{ ...projected[0]!, content: [imageBlock(1)] }, ...projected.slice(1)]).continuous).toBe(true);
+    for (const tail of [omission, twoOmitted, { ...oneOmitted, extra: true }, { ...oneOmitted, text: "[1 images omitted: provider image limit]" }]) {
+      expect(ledger.compare([{ ...projected[0]!, content: [imageBlock(1), tail] }, ...projected.slice(1)]).continuous).toBe(false);
+    }
+    expect(ledger.compare([{ ...projected[0]!, content: [oneOmitted, imageBlock(1)] }, ...projected.slice(1)]).continuous).toBe(false);
     expect(ledger.compare([{ ...projected[0]!, content: [omission, imageBlock(1)] }, ...projected.slice(1)]).continuous).toBe(false);
-    expect(ledger.compare([{ ...projected[0]!, content: [imageBlock(0)] }, ...projected.slice(1)]).continuous).toBe(false);
-    expect(ledger.compare([{ ...projected[0]!, content: [{ ...imageBlock(1), data: "edited-retained-image" }] }, ...projected.slice(1)]).continuous).toBe(false);
+    expect(ledger.compare([{ ...projected[0]!, content: [imageBlock(0), oneOmitted] }, ...projected.slice(1)]).continuous).toBe(false);
+    expect(ledger.compare([{ ...projected[0]!, content: [{ ...imageBlock(1), data: "edited-retained-image" }, oneOmitted] }, ...projected.slice(1)]).continuous).toBe(false);
     expect(ledger.compare([{ ...projected[0]!, content: [omission] }, ...projected.slice(1)]).continuous).toBe(false);
   });
   test("moving a retained image across source text is not a count projection", () => {
@@ -212,11 +223,38 @@ describe("semantic context ledger", () => {
     const keys = ledger.explicitInputKeys(before);
     history.push(...Array.from({ length: 4 }, (_, index) => imageMessage("toolResult", index + 2, true)));
     const projected = hostProjection(ledger, history);
-    expect(projected[0]!.content).toEqual([text, imageBlock(1)]);
+    expect(projected[0]!.content).toEqual([text, imageBlock(1), oneOmitted]);
     expect(ledger.explicitInputKeys(projected)).toEqual(keys);
-    const reordered = [{ ...projected[0]!, content: [imageBlock(1), text] }, ...projected.slice(1)];
+    const reordered = [{ ...projected[0]!, content: [imageBlock(1), text, oneOmitted] }, ...projected.slice(1)];
     expect(ledger.compare(reordered).continuous).toBe(false);
     expect(ledger.explicitInputKeys(reordered)).not.toEqual(keys);
+  });
+  test("a plural clamp preserves literal counted text and a leading reminder in replay and history", () => {
+    const ledger = new ContextLedger();
+    const reminder = { type: "text" as const, text: "Current workspace" };
+    const original: UserMessage = { role: "user", timestamp: 1, content: [imageBlock(0), twoOmitted, imageBlock(1)] };
+    const history: Message[] = [original];
+    const project = (): Message[] => {
+      const [first, ...rest] = hostProjection(ledger, history);
+      if (first?.role !== "user" || typeof first.content === "string") throw new Error("Expected user blocks");
+      return [{ ...first, content: [reminder, ...first.content] }, ...rest];
+    };
+    const before = project();
+    ledger.checkpoint(before);
+    const keys = ledger.explicitInputKeys(before);
+    history.push(...Array.from({ length: 5 }, (_, i) => imageMessage("toolResult", i + 2, true)));
+    const projected = project();
+    expect(projected[0]!.content).toEqual([reminder, twoOmitted, twoOmitted]);
+    expect(ledger.compare(projected).continuous).toBe(true);
+    expect(ledger.explicitInputKeys(projected)).toEqual(keys);
+    const legacy = [{ ...projected[0]!, content: [reminder, twoOmitted] }, ...projected.slice(1)];
+    expect(ledger.compare(legacy).continuous).toBe(true);
+    expect(ledger.explicitInputKeys(legacy)).toEqual(keys);
+    for (const content of [[twoOmitted, twoOmitted], [oneOmitted, twoOmitted, twoOmitted], [reminder, oneOmitted, twoOmitted]]) {
+      const edited = [{ ...projected[0]!, content }, ...projected.slice(1)];
+      expect(ledger.compare(edited).continuous).toBe(false);
+      expect(ledger.explicitInputKeys(edited)).not.toEqual(keys);
+    }
   });
   test.each(["user", "developer", "toolResult"] as const)("%s projections require this ledger's provenance and image-capable model", role => {
     const owner = new ContextLedger();
@@ -253,7 +291,7 @@ describe("semantic context ledger", () => {
     expect(ledger.compare(atCap).continuous).toBe(true);
     history.push(imageMessage("toolResult", 5, true));
     const projected = hostProjection(ledger, history);
-    expect(projected[0]!.content).toEqual([omission]);
+    expect(projected[0]!.content).toEqual([omission, oneOmitted]);
     expect(ledger.compare(projected).continuous).toBe(true);
     expect(ledger.compare([{ ...projected[0]!, content: [] }, ...projected.slice(1)]).continuous).toBe(false);
     expect(ledger.compare([projected[0]!, { ...output, content: [] }, ...projected.slice(2)]).continuous).toBe(false);
@@ -285,7 +323,7 @@ describe("semantic context ledger", () => {
       ledger.checkpoint(hostProjection(ledger, history));
       history.push(...Array.from({ length: 6 }, (_, index) => imageMessage("toolResult", index + 1, true)));
       const projected = hostProjection(ledger, history);
-      expect(projected[0]!.content).toEqual(typeof content === "string" ? omission.text : [{ type: "text", text: "" }]);
+      expect(projected[0]!.content).toEqual(typeof content === "string" ? omission.text : [{ type: "text", text: "" }, oneOmitted]);
       expect(ledger.compare(projected).continuous).toBe(true);
       expect(ledger.compare([{ ...projected[0]!, content: [] }, ...projected.slice(1)]).continuous).toBe(false);
       if (typeof content !== "string") expect(ledger.compare([{ ...projected[0]!, content: [omission] }, ...projected.slice(1)]).continuous).toBe(false);

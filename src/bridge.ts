@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import manifest from "../package.json";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
   CallToolRequestSchema, ListToolsRequestSchema, JSONRPCMessageSchema, JSONRPCRequestSchema,
@@ -148,7 +149,7 @@ export async function createBridge(options: {
   const rpcPending = new Map<RequestId, Entry>();
   const incomingIds = new Set<RequestId>();
   const queue: Entry[] = [];
-  const mcp = new Server({ name: "omp-agy-bridge", version: "1.0.0" }, { capabilities: { tools: {} } });
+  const mcp = new Server({ name: "omp-agy-bridge", version: manifest.version }, { capabilities: { tools: {} } });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: () => randomBytes(24).toString("base64url"),
     onsessioninitialized: () => { initialized = true; options.onActivity(); },

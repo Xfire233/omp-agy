@@ -1,5 +1,6 @@
 import { expect, test as bunTest } from "bun:test";
 import { DEFAULT_RUNNER_CONFIG, parseCleanupEvent, RunnerDiagnosticCapture, wslScriptSource } from "../src/runner.ts";
+import { ACCOUNT_LOGIN_EXIT } from "../src/account-login.ts";
 
 // Linux discovers marked processes across the boot, not only this temp HOME.
 const fixtureGeneration = crypto.randomUUID();
@@ -67,6 +68,73 @@ ${body}
   return stdout;
 }
 
+// Use the real lock check and foreground launch logic, but never the production
+// HOME, identity preflight, or official CLI. The fake CLI asserts FD 9 is held.
+const login = wslScriptSource(await Bun.file(new URL("../scripts/account-login.sh", import.meta.url)).text());
+const loginFixtureSource = `${login.slice(0, login.indexOf("(( $#"))}
+home=$1 cache=$1/.cache registry=$1/.cache/omp-agy
+lock=$registry/registry.lock
+${login.slice(login.indexOf("check_directory()"), login.indexOf("for path in"))}
+${login.slice(login.indexOf("# Create only the registry infrastructure"), login.indexOf("# Use the official SSH/manual OAuth flow"))}
+launch=(/usr/bin/bash -p "$home/fake-login-cli.sh" "$home")
+${login.slice(login.indexOf("# Run directly in the foreground"))}`;
+function registryFixtureWithLogin(body: string) {
+  return registryFixture(`printf '%s' '${Buffer.from(loginFixtureSource).toString("base64")}' | base64 -d > "$home/login.sh"
+cat > "$home/fake-login-cli.sh" <<'CLI'
+set -euo pipefail
+home=$1
+[[ $home/.cache/omp-agy/registry.lock -ef /proc/$$/fd/9 ]] || exit 91
+code=0
+/usr/bin/flock --exclusive --nonblock --conflict-exit-code 90 "$home/.cache/omp-agy/registry.lock" /usr/bin/true || code=$?
+[[ $code == 90 ]] || exit 91
+if [[ -f $home/login-launches ]]; then
+  status_file=$home/reopen-exit
+else
+  status_file=$home/first-exit
+fi
+printf 'launch\\n' >> "$home/login-launches"
+if [[ -f $status_file ]]; then exit "$(<"$status_file")"; fi
+CLI
+login_status() {
+  status=0
+  /usr/bin/bash -p "$home/login.sh" "$home" > "$home/login-out" 2> "$home/login-error" || status=$?
+}
+${body}`);
+}
+
+test("login distinguishes a held registry lock from an activation and retries after verified recovery", async () => {
+  await registryFixtureWithLogin(`make_activation
+printf '%s\\n' 22222222-2222-4222-8222-222222222222 > "$runtime/boot-id"
+exec 8> "$root/registry.lock"
+flock --exclusive 8
+login_status </dev/null
+[[ $status == ${ACCOUNT_LOGIN_EXIT.registryLocked} && $(<"$home/login-error") == *wait* ]]
+exec 8>&-
+login_status </dev/null
+[[ $status == ${ACCOUNT_LOGIN_EXIT.activationPresent} && $(<"$home/login-error") == */agy-reset* ]]
+[[ -d $runtime && ! -e $home/login-launches && ! -e $root/receipts ]]
+reset > "$home/reset-out"
+[[ ! -e $runtime && -f $root/receipts/${fixtureGeneration}/cleanup ]]
+login_status <<< ''
+[[ $status == 0 && $(<"$home/login-launches") == launch ]]
+flock --exclusive --nonblock "$root/registry.lock" true`);
+});
+
+test("native CLI exit codes cannot masquerade as a login registry refusal, including on reopen", async () => {
+  await registryFixtureWithLogin(`for code in ${ACCOUNT_LOGIN_EXIT.registryLocked} ${ACCOUNT_LOGIN_EXIT.activationPresent}; do
+  printf '%s\\n' "$code" > "$home/first-exit"
+  login_status <<< r
+  [[ $status == 1 && $(<"$home/login-error") == *"($code)"* ]]
+  [[ $(<"$home/login-launches") == launch ]]
+  rm "$home/first-exit" "$home/login-launches"
+  printf '%s\\n' "$code" > "$home/reopen-exit"
+  login_status <<< r
+  [[ $status == 1 && $(<"$home/login-error") == *"($code)"* ]]
+  [[ $(<"$home/login-launches") == $'launch\\nlaunch' ]]
+  rm "$home/login-launches" "$home/reopen-exit"
+done`);
+});
+
 test("reclaims proven prior-boot activation and keeps durable identity-bound receipt", async () => {
   const out = await registryFixture(`make_activation
 printf '%s\\n' 22222222-2222-4222-8222-222222222222 > "$runtime/boot-id"
@@ -81,11 +149,15 @@ receipt=$root/receipts/${fixtureGeneration}
 });
 
 test("same-boot unknown workers remain fenced with actionable activation path", async () => {
-  await registryFixture(`make_activation
+  await registryFixtureWithLogin(`make_activation
 printf '999999 123 ${fixtureGeneration} supervisor\\n' > "$runtime/owner"
 printf '999999 123 999999 ${fixtureGeneration}\\n' > "$runtime/producer"
+login_status </dev/null
+[[ $status == ${ACCOUNT_LOGIN_EXIT.activationPresent} && ! -e $home/login-launches ]]
 if reset > "$home/out" 2> "$home/error"; then exit 91; fi
 [[ -d $runtime ]]
+login_status </dev/null
+[[ $status == ${ACCOUNT_LOGIN_EXIT.activationPresent} && ! -e $home/login-launches && ! -e $root/receipts ]]
 [[ $(<"$home/error") == *"$runtime"* && $(<"$home/error") == *unknown* ]]`);
 });
 

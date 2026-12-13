@@ -26,7 +26,7 @@ type Classification = "observed" | "failed" | "partial" | "not_observed" | "unsu
 type AcceptanceId = `A${"01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12"}`;
 type Profile = "custom-clean" | "default-agy";
 interface Finding { id: AcceptanceId; criterion: string; classification: Classification; evidence: unknown }
-interface ScenarioResult { scenario: string; profile: Profile; classification: Classification; startedAt: string; durationMs: number; findings: Finding[]; error?: string; trace: string }
+interface ScenarioResult { scenario: string; profile: Profile; ompVersion?: string; classification: Classification; startedAt: string; durationMs: number; findings: Finding[]; error?: string; trace: string }
 interface Options { scenarios: string[]; profiles: Profile[]; out: string; omp: string; model?: string; deadlineMs: number; askDelayMs: number; keep: boolean; mcpWireAudit: boolean; interrupted?: boolean }
 interface McpFixture { serverName: string; marker: string; exactId: string; results: Record<string, CallToolResult>; trace: string; privateRoot: string }
 interface PromptTextEvidence { ticketId: string; messageIds: string[]; text: string; messageCount: number; boundary: "outbound prompt through its correlated prompt_result" }
@@ -68,7 +68,7 @@ async function bounded<T>(promise: Promise<T>, milliseconds: number, label: stri
   finally { clearTimeout(timer); }
 }
 
-/** A bounded JSON-lines client for the installed 18.13.1 wire protocol. */
+/** A bounded JSON-lines client for the installed host's negotiated wire protocol. */
 export class Host {
   private child?: ptree.ChildProcess<"pipe">;
   private sequence = 0;
@@ -99,7 +99,9 @@ export class Host {
   private closing?: Promise<void>;
   constructor(readonly trace: string, readonly roots: string[], readonly deadlineMs: number) { this.sink = Bun.file(trace).writer(); }
   cleanupIssue?: string;
-  cleanupCommandsAvailable = true;
+  ompVersion?: string;
+  get exitCode() { return this.child?.exitCode; }
+  cleanupCommandsAvailable = false;
   get evidenceTruncated(): boolean { return this.traceTruncated; }
   get pid(): number | undefined { return this.child?.pid; }
   record(direction: string, frame: unknown): void {
@@ -110,14 +112,17 @@ export class Host {
     this.sink.write(line);
   }
   async start(executable: string, cwd: string, env: Record<string, string>, args: string[]): Promise<void> {
-    this.record("launch", { executable, args, cwd, isolation: "temporary HOME/USERPROFILE/config/session; no credential copies", ompVersionExpected: "18.13.1" });
-    this.child = ptree.spawn([executable, "--version"], { cwd, env, stdin: "pipe" });
+    const command = /\.js$/i.test(executable) ? [process.execPath, resolve(executable)] : [executable];
+    this.record("launch", { command, args, cwd, isolation: "temporary HOME/USERPROFILE/config/session; no credential copies" });
+    this.child = ptree.spawn([...command, "--version"], { cwd, env, stdin: "pipe" });
     this.child.stdin.end();
     const [version, versionCode] = await bounded(Promise.all([new Response(this.child.stdout).text(), this.child.exited]), 15_000, "actual OMP version");
     this.record("executable_version", { version: version.trim(), exitCode: versionCode, stderr: this.child.peekStderr() });
-    assert(versionCode === 0 && /\b18\.13\.1\b/.test(version), "Actual OMP executable is not the authorized 18.13.1 target");
+    const measured = /^(?:omp\/)?(\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)$/.exec(version.trim());
+    assert(versionCode === 0 && measured, `OMP --version failed (exit ${versionCode}); verify the CLI and Bun runtime`);
+    this.ompVersion = measured[1];
     assert(!this.stopped, "Acceptance interrupted before extension launch");
-    this.child = ptree.spawn([executable, ...args], { cwd, env, stdin: "pipe" });
+    this.child = ptree.spawn([...command, ...args], { cwd, env, stdin: "pipe" });
     // ptree drains stderr eagerly and owns only this process tree; no wsl --shutdown/terminate.
     void this.child.exited.then(code => this.fail(new Error(`OMP exited (${code})`)), error => this.fail(new Error(errorText(error))));
     void this.consume(this.child.stdout).catch(error => this.fail(new Error(errorText(error))));
@@ -125,6 +130,15 @@ export class Host {
     assert(ready, "Missing OMP ready frame");
     // Use v2 reassembly from the installed host, not a guessed fragmentation protocol.
     if (Array.isArray(ready.supportedProtocolVersions) && ready.supportedProtocolVersions.includes(2)) await this.request({ type: "negotiate_protocol", protocolVersion: 2 });
+  }
+  // Unknown slash commands are ordinary model input. Check extension ownership,
+  // not merely readiness or the absence of errors on stderr, before dispatch.
+  async requireExtensionCommands(names: readonly string[]): Promise<void> {
+    const { commands } = await this.request({ type: "get_available_commands" });
+    for (const name of names) {
+      const matches = commands.filter((entry: { name: string }) => entry.name === name);
+      assert(matches.length === 1 && matches[0].source === "extension", `Missing or ambiguous /${name} extension registration`);
+    }
   }
   private fail(error: Error): void { if (this.stopped) return; this.fatal = error; for (const listener of this.listeners) listener({ type: "acceptance_transport_error", error: error.message }); }
   private async consume(stream: ReadableStream<Uint8Array>): Promise<void> {
@@ -325,7 +339,7 @@ function answeredAsk(host: Host, marker: string): boolean {
 }
 
 async function configureProjectAgyRole(context: Context, tools: string[]) {
-  // Installed 18.13.1 performs fresh filesystem discovery at each task spawn.
+  // The host performs fresh filesystem discovery at each task spawn.
   const role = "acceptance-agy";
   const selector = `${context.model.provider}/${context.model.id}`;
   const directory = join(context.project, ".omp", "agents");
@@ -596,35 +610,38 @@ const scenarios: Record<string, { description: string; acceptance: AcceptanceId[
     },
   },
   steer: {
-    description: "Steer during real streaming; retain ACP identities/status snapshots", acceptance: ["A07"],
+    description: "Queue steering while streaming on a tool-capable host; deliver after the original turn", acceptance: ["A07"],
     async run(c) {
       const before = await c.host.status(); const event = c.host.wait(frame => frame.type === "message_update" && frame.assistantMessageEvent?.type === "text_delta", c.options.deadlineMs, false);
-      const id = await c.host.begin("Write a detailed numbered explanation of 200 distinct principles of software reliability. Do not call tools. Keep writing until all 200 are covered.");
-      await event; const active = await c.host.request({ type: "get_state" }); assert(active.isStreaming, "Stream ended before steering; cannot claim live delivery");
+      const original = `${c.marker}_ORIGINAL`;
+      const deferred = `${c.marker}_STEER`;
+      const id = await c.host.begin(`Write 30 short numbered explanations of software reliability principles. Do not call tools. After item 30, finish with exactly ${original}.`);
+      await event; const active = await c.host.request({ type: "get_state" }); assert(active.isStreaming, "Stream ended before steering could be queued");
       const activeSnapshot = await c.host.status();
-      assert((await c.host.request({ type: "get_state" })).isStreaming, "Stream ended during status capture; steering was not live");
-      await c.host.request({ type: "steer", message: `Change direction now. Your next response must contain ${c.marker}_STEER and end immediately. This unique marker supersedes the prior long explanation.` });
+      assert((await c.host.request({ type: "get_state" })).isStreaming, "Stream ended during status capture; steering was not queued during streaming");
+      await c.host.request({ type: "steer", message: `For the next turn, reply only ${deferred}.` });
       const result = await c.host.finish(id); await c.host.settled(); const after = await c.host.status(); const initialPromptText = c.host.promptText(id); const text = initialPromptText.text;
-      c.find("A07", "Steering admitted while host streaming and influences output", text.includes(`${c.marker}_STEER`) ? "observed" : "failed", { active, result, initialPromptText, text, before, after });
+      const deferredOnceAfterOriginal = text.includes(original) && text.indexOf(deferred) > text.indexOf(original) && text.indexOf(deferred) === text.lastIndexOf(deferred);
+      c.find("A07", "Queued input appears once after the original output", deferredOnceAfterOriginal ? "observed" : "failed", { active, result, initialPromptText, before, after });
       const identityStable = !!activeSnapshot?.acpSessionId && activeSnapshot.acpSessionId === after?.acpSessionId && !!activeSnapshot.generation && activeSnapshot.generation === after?.generation;
       const producerStable = Number.isInteger(activeSnapshot?.producerPid) && activeSnapshot!.producerPid > 0 && activeSnapshot!.producerPid === after?.producerPid && activeSnapshot!.pgid === after?.pgid;
       const acceptedDelta = Number(after?.counters?.steeringAccepted ?? 0) - Number(activeSnapshot?.counters?.steeringAccepted ?? 0);
-      c.find("A07", "Same ACP session/generation/producer and official steering acceptance", identityStable && producerStable && acceptedDelta === 1 ? "observed" : "failed", { activeSnapshot, after, identityStable, producerStable, acceptedDelta });
-      assert(identityStable && producerStable && acceptedDelta === 1, "Official live steering acceptance or stable ACP producer identity not observed");
+      c.find("A07", "Stable ACP session/generation/producer without native replacement", identityStable && producerStable && acceptedDelta === 0 ? "observed" : "failed", { activeSnapshot, after, identityStable, producerStable, acceptedDelta });
+      assert(identityStable && producerStable && acceptedDelta === 0, "Queued steering caused a native acceptance or changed ACP producer identity");
       const followupFile = `steer-followup-${c.marker}.txt`;
       await writeFile(join(c.project, followupFile), `FOLLOWUP_${c.marker}\n`);
       const toolStart = c.host.events.length;
-      const followup = await complete(c, `New explicit user turn: use OMP read exactly once on ${followupFile}, then return its exact content. Do not re-send or reinterpret the previous steering input and do not use native filesystem tools.`);
+      const followup = await complete(c, `New explicit user turn: use OMP read exactly once on ${followupFile}, then return its exact content. Do not repeat the previous reply and do not use native filesystem tools.`);
       const afterFollowup = await c.host.status();
       const followupTools = toolsSince(c.host, toolStart);
       const acceptanceUnchanged = Number(afterFollowup?.counters?.steeringAccepted) === Number(after?.counters?.steeringAccepted);
       const invocationDelta = Number(afterFollowup?.providerInvocations ?? 0) - Number(after?.providerInvocations ?? 0);
       const sameActivation = afterFollowup?.acpSessionId === after?.acpSessionId && afterFollowup?.generation === after?.generation;
       const reentered = followupTools.includes("read") && invocationDelta >= 2;
-      const noNewSteering = acceptanceUnchanged && sameActivation && reentered && followup.includes(`FOLLOWUP_${c.marker}`);
-      c.find("A07", "Explicit post-steer followup and real tool reentry without another accepted steering submission", noNewSteering ? "observed" : "failed", { after, afterFollowup, followupTools, followup, acceptanceUnchanged, invocationDelta, sameActivation, evidenceScope: "official acceptance counters and runtime identities; raw ACP prompt bytes are not logged" });
-      assert(noNewSteering, "Post-steer followup/tool reentry changed accepted steering count, activation, or failed its real read");
-      assert(text.includes(`${c.marker}_STEER`), "Steering marker absent from subsequent output");
+      const noReplay = acceptanceUnchanged && sameActivation && reentered && followup.includes(`FOLLOWUP_${c.marker}`) && !followup.includes(deferred);
+      c.find("A07", "Explicit post-drain followup and real tool reentry without replay", noReplay ? "observed" : "failed", { after, afterFollowup, followupTools, followup, acceptanceUnchanged, invocationDelta, sameActivation, evidenceScope: "official counters, assistant output and runtime identities; raw ACP prompt bytes are not logged" });
+      assert(noReplay, "Post-drain followup replayed deferred input, changed activation, or failed its real read");
+      assert(deferredOnceAfterOriginal, "Deferred output was missing, repeated, or preceded the original completion marker");
     },
   },
   "cold-cancel": {
@@ -651,10 +668,12 @@ const scenarios: Record<string, { description: string; acceptance: AcceptanceId[
     async run(c) {
       await c.host.request({ type: "set_interrupt_mode", mode: "wait" }); const tool = c.host.wait(frame => frame.type === "tool_execution_start" && frame.toolName === "bash", c.options.deadlineMs, false);
       const command = windowsPowerShell("Start-Sleep -Seconds 12; Write-Output TOOL_BOUNDARY_DONE");
-      const id = await c.host.begin(`Use OMP bash to execute exactly ${JSON.stringify(command)}. Wait for its actual result, then say ORIGINAL_RESPONSE. Do not use native tools.`); await tool;
-      await c.host.request({ type: "steer", message: `At the tool boundary replace the planned answer with ${c.marker}_BOUNDARY.` });
+      const id = await c.host.begin(`Use OMP bash to execute exactly ${JSON.stringify(command)}. Wait for its actual result, then end your reply with ${c.marker}_ORIGINAL_RESPONSE. Do not use native tools.`); await tool;
+      await c.host.request({ type: "steer", message: `In a new reply, say only ${c.marker}_BOUNDARY.` });
       const queue = await c.host.request({ type: "get_state" }); await c.host.finish(id); await c.host.settled(); const text = c.host.promptText(id).text; const status = await c.host.status();
-      c.find("A08", "Tool-phase steering under host wait policy", text.includes(`${c.marker}_BOUNDARY`) ? "observed" : "failed", { queue, text, status, toolTimeline: c.host.events }); assert(text.includes(`${c.marker}_BOUNDARY`), "Tool-boundary steering marker absent");
+      const original = text.indexOf(`${c.marker}_ORIGINAL_RESPONSE`); const deferred = text.indexOf(`${c.marker}_BOUNDARY`);
+      const observed = original >= 0 && deferred > original && deferred === text.lastIndexOf(`${c.marker}_BOUNDARY`);
+      c.find("A08", "Tool-phase steering is delivered once after original output", observed ? "observed" : "failed", { queue, text, status, toolTimeline: c.host.events }); assert(observed, "Tool-boundary output did not follow the original tool-backed response exactly once");
     },
   },
   "steer-ask": {
@@ -662,8 +681,10 @@ const scenarios: Record<string, { description: string; acceptance: AcceptanceId[
     async run(c) {
       await c.host.request({ type: "set_interrupt_mode", mode: "wait" }); let steered = false;
       const answer = interactiveAnswer(c.host, c.marker);
-      c.host.uiHandler = async request => { if (!steered && ["ask", "select"].includes(request.method)) { steered = true; await c.host.request({ type: "steer", message: `After consuming the separate ask answer, include ${c.marker}_ASK_STEER in the final response.` }); } await answer(request); };
-      const text = await complete(c, askPrompt(c.marker)); const observed = steered && answeredAsk(c.host, c.marker) && text.includes(`${c.marker}_YES`) && text.includes(`${c.marker}_ASK_STEER`);
+      c.host.uiHandler = async request => { if (!steered && ["ask", "select"].includes(request.method)) { steered = true; await c.host.request({ type: "steer", message: `In a new reply, say only ${c.marker}_ASK_STEER.` }); } await answer(request); };
+      const text = await complete(c, askPrompt(c.marker));
+      const original = text.indexOf(`${c.marker}_YES`); const deferred = text.indexOf(`${c.marker}_ASK_STEER`);
+      const observed = steered && answeredAsk(c.host, c.marker) && original >= 0 && deferred > original && deferred === text.lastIndexOf(`${c.marker}_ASK_STEER`);
       c.find("A08", "Ask answer and boundary steer remain separate", observed ? "observed" : "failed", { steered, text, snapshots: c.host.snapshots }); assert(observed, "Separate ask answer and steering were not both observed");
     },
   },
@@ -976,6 +997,8 @@ async function runScenario(name: string, profile: Profile, options: Options): Pr
       if (cleanupAudit) environment.OMP_AGY_CLEANUP_AUDIT_PATH = cleanupAudit.path;
       if (mcpWireAudit) environment.OMP_AGY_MCP_WIRE_AUDIT_FILE = mcpWireAudit.path;
       await host.start(options.omp, project, environment, args);
+      await host.requireExtensionCommands(["agy-status", "agy-stop"]);
+      host.cleanupCommandsAvailable = true;
       await host.request({ type: "set_auto_retry", enabled: false }); await host.request({ type: "set_auto_compaction", enabled: false });
       await host.request({ type: "set_cache_warming", mode: "off" }); await host.request({ type: "set_ask_dialog", enabled: true });
       const available = await host.request({ type: "get_available_models" }); const models = (available?.models ?? []) as Frame[];
@@ -1027,7 +1050,7 @@ async function runScenario(name: string, profile: Profile, options: Options): Pr
     if (host.cleanupIssue) { findings.push({ id: "A09", criterion: "Owned OMP tree cleanup", classification: "failed", evidence: host.cleanupIssue }); classification = "failed"; }
     if (!options.keep) await rm(root, { recursive: true, force: true }).catch(cause => { findings.push({ id: "A09", criterion: "Temporary project/config cleanup", classification: "failed", evidence: errorText(cause) }); classification = "failed"; });
   }
-  return redact({ scenario: name, profile, classification, startedAt, durationMs: Math.round(performance.now() - began), findings, error, trace: basename(trace) }, host.roots) as ScenarioResult;
+  return redact({ scenario: name, profile, ompVersion: host.ompVersion, classification, startedAt, durationMs: Math.round(performance.now() - began), findings, error, trace: basename(trace) }, host.roots) as ScenarioResult;
 }
 
 function parseOptions(argv: string[]): Options | undefined {
@@ -1057,7 +1080,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       const findings = results.flatMap(result => result.findings.filter(finding => finding.id === id));
       return [id, { classification: findings.some(item => item.classification === "failed") ? "failed" : findings.length ? "partial" : "not_observed", findings, fullContractAccepted: false, remaining: "Scenario observations are scoped evidence, not blanket matrix acceptance. Merge direct MCP/ACP/supervisor and TUI evidence; all named contract subcriteria must be observed." }];
     }));
-    await writeFile(join(options.out, "report.json"), `${JSON.stringify({ schemaVersion: 1, target: { omp: "18.13.1", wslDistribution: "omp-agy-wsl", wslUser: "agy", agyExecutable: "/home/agy/.local/bin/agy" }, generatedAt: new Date().toISOString(), evidenceKind: "real-omp-rpc-cli", noAutomaticRetries: true, noCredentialCopies: true, scenarios: results, acceptance: matrix }, null, 2)}\n`);
+    const versions = [...new Set(results.flatMap(result => result.ompVersion ? [result.ompVersion] : []))];
+    const target = { omp: versions.length === 1 ? versions[0] : null, ompVersions: versions, wslDistribution: "omp-agy-wsl", wslUser: "agy", agyExecutable: "/home/agy/.local/bin/agy" };
+    await writeFile(join(options.out, "report.json"), `${JSON.stringify({ schemaVersion: 1, target, generatedAt: new Date().toISOString(), evidenceKind: "real-omp-rpc-cli", noAutomaticRetries: true, noCredentialCopies: true, scenarios: results, acceptance: matrix }, null, 2)}\n`);
   };
   await report();
   runs: for (const profile of options.profiles) for (const scenario of options.scenarios) {

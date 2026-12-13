@@ -3,7 +3,6 @@ import { AuthStorage, SqliteAuthCredentialStore, type Model } from "@oh-my-pi/pi
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ProviderConfig, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,7 +40,8 @@ function hostFixture(registry?: ModelRegistry) {
       if (config.models?.length) {
         models.clear();
         for (const model of config.models) models.set(`${name}/${model.id}`, {
-          ...model, api: config.api!, provider: name, baseUrl: config.baseUrl!, identity: { class: "unknown" }, compat: undefined,
+          ...model, reasoning: model.reasoning ?? false, api: model.api ?? config.api!, provider: name,
+          baseUrl: config.baseUrl!, identity: { class: "unknown" }, compat: undefined,
         });
       }
     },
@@ -51,6 +51,7 @@ function hostFixture(registry?: ModelRegistry) {
   } as unknown as ExtensionAPI;
   const context = {
     hasUI: false, agent: { kind: "main" },
+    isIdle: () => true, hasPendingMessages: () => false,
     ui: { notify: (message: string, level?: string) => { notices.push({ message, level }); }, setStatus: () => {}, setWidget: () => {} },
     sessionManager: { getSessionId: () => "entry-regression-session", getBranch: () => [], getEntries: () => [] }, abort: () => {},
     modelRegistry: registry ?? { find: (provider: string, id: string) => models.get(`${provider}/${id}`) },
@@ -104,6 +105,68 @@ describe("extension entry lifecycle", () => {
       expect(fixture.selected.map(model => model.id)).toEqual([row.id]);
       expect(fixture.notices.at(-1)?.message).toContain("Submit a new explicit input");
     } finally { discover.mockRestore(); }
+  });
+
+  test("missing host lookup uses exact provider and ID, and unsupported selection never starts discovery", async () => {
+    const fixture = hostFixture(), row = liveModel("entry-alternate");
+    const discover = spyOn(ProviderRuntime.prototype, "discover").mockResolvedValue([row]);
+    const registry = fixture.context.modelRegistry;
+    Reflect.deleteProperty(registry, "find");
+    Object.assign(registry, { getAll: () => [{ ...row, provider: "other" }, { ...row, provider: "omp-agy" }] });
+    try {
+      await extension(fixture.pi);
+      await fixture.commands.get("agy")!.handler(row.id, fixture.context);
+      expect(fixture.selected[0]?.provider).toBe("omp-agy");
+      Reflect.deleteProperty(fixture.pi, "setModel");
+      await fixture.commands.get("agy")!.handler(row.id, fixture.context);
+      expect(fixture.notices.at(-1)?.message).toContain("/agy-doctor report");
+      expect(discover).toHaveBeenCalledTimes(1);
+    } finally { discover.mockRestore(); }
+  });
+
+  test("report strips untrusted host and ACP diagnostics and leaves recovery commands available", async () => {
+    const fixture = hostFixture();
+    Object.assign(fixture.pi, { pi: { VERSION: "private-version\x1b[2J" } });
+    const discover = spyOn(ProviderRuntime.prototype, "discover").mockRejectedValue(new Error("ACP protocol private-error"));
+    try {
+      await extension(fixture.pi);
+      const doctor = fixture.commands.get("agy-doctor")!;
+      await doctor.handler("live", fixture.context);
+      await doctor.handler("report", fixture.context);
+      expect(JSON.parse(fixture.notices.at(-1)!.message)).toMatchObject({ host: { version: "unknown" }, issue: "acp" });
+      expect(JSON.stringify(fixture.notices)).not.toContain("private-");
+      expect(discover).toHaveBeenCalledTimes(1);
+      const unsupported = hostFixture();
+      Reflect.deleteProperty(unsupported.pi, "registerProvider");
+      await extension(unsupported.pi);
+      await unsupported.commands.get("agy-doctor")!.handler("", unsupported.context);
+      expect(unsupported.notices[0]?.message).toContain("registerProvider unavailable");
+      expect(unsupported.commands.has("agy")).toBe(false);
+    } finally { discover.mockRestore(); }
+  });
+
+  test("version drift refreshes capacity before admission and never submits a stale oversized request", async () => {
+    config = { ...defaultConfig, instructions: "isolated-version-drift" };
+    const fixture = hostFixture(), id = "changed-cli-model";
+    const peer = (version: string, capacity?: number) => ({
+      phase: "idle", runner: { evidence: { version } }, models: [{ id, name: id }], selectedModel: id,
+      selectorMode: "config", capabilities: {}, modelContextWindows: capacity ? new Map([[id, capacity]]) : undefined,
+      async discoverModelOptions() { return this.models; }, async stop() { this.phase = "stopped"; }, snapshot() { return { phase: this.phase }; },
+    });
+    const first = peer("1.5.14", 600000), live = peer("1.6.0"), second = peer("1.6.0", 500000);
+    const peers = [first, live, second];
+    const open = spyOn(SessionController, "open").mockImplementation(async () => peers.shift() as unknown as SessionController);
+    try {
+      await extension(fixture.pi);
+      await fixture.events.get("session_start")!({}, fixture.context);
+      await fixture.commands.get("agy")!.handler(id, fixture.context);
+      const response = await routeProviderStream(fixture.selected[0]!, { messages: [{ role: "user", content: "test", timestamp: 1 }] },
+        { sessionId: fixture.context.sessionManager.getSessionId() }).result();
+      expect(response.errorMessage).toContain("runtime's context budget 500000");
+      expect(fixture.context.modelRegistry.find("omp-agy", id)?.contextWindow).toBe(500000);
+      expect([first.phase, live.phase, second.phase]).toEqual(["stopped", "stopped", "stopped"]);
+      expect(open).toHaveBeenCalledTimes(3);
+    } finally { open.mockRestore(); await fixture.events.get("session_shutdown")?.({}, fixture.context); }
   });
 
   test("prepared factories republish immutable proven rows without another WSL session", async () => {
@@ -173,7 +236,98 @@ describe("extension entry lifecycle", () => {
       await extension(fixture.pi); const registrations = fixture.providers.length;
       await fixture.commands.get("agy")!.handler("entry-never-advertised", fixture.context);
       expect(fixture.selected).toHaveLength(0); expect(fixture.providers).toHaveLength(registrations);
-      expect(fixture.notices.at(-1)).toEqual({ message: "cleanup_failed: unconfirmed discovery cleanup", level: "error" });
+      expect(fixture.notices.at(-1)).toEqual({ message: expect.stringMatching(/Cleanup unconfirmed.*\/agy-reset/), level: "error" });
+    } finally { discover.mockRestore(); }
+  });
+
+  test("doctor stays local, rejects extra arguments and leaves status JSON unchanged", async () => {
+    config = { ...defaultConfig, instructions: "private-instructions", runner: { accountDirectory: "/private-account" } };
+    const discover = spyOn(ProviderRuntime.prototype, "discover").mockRejectedValue(new Error("unexpected discovery"));
+    const fixture = hostFixture();
+    try {
+      await extension(fixture.pi);
+      const doctor = fixture.commands.get("agy-doctor")!;
+      await doctor.handler("", fixture.context);
+      expect(fixture.notices[0]?.message).toContain("Authentication and quota: not checked.");
+      expect(fixture.notices[0]?.message).toContain("/agy-doctor live");
+      await doctor.handler("live private-arg", fixture.context);
+      expect(fixture.notices.at(-1)?.message).toContain("Usage:");
+      expect(JSON.stringify(fixture.notices)).not.toContain("private-");
+      expect(discover).toHaveBeenCalledTimes(0);
+      await fixture.commands.get("agy-status")!.handler("", fixture.context);
+      expect(JSON.parse(fixture.notices.at(-1)!.message)).toMatchObject({ type: "omp-agy-status", phase: "stopped", providerInvocations: 0 });
+    } finally { discover.mockRestore(); }
+  });
+
+  test("live doctor refuses turns, queued input, active and idle bound controllers without stopping them", async () => {
+    const discover = spyOn(ProviderRuntime.prototype, "discover").mockResolvedValue([]);
+    const stop = spyOn(ProviderRuntime.prototype, "stop").mockResolvedValue(undefined);
+    const snapshot = spyOn(ProviderRuntime.prototype, "snapshot").mockReturnValue({ phase: "stopped" });
+    const fixture = hostFixture();
+    const context = { ...fixture.context, abort: () => { throw new Error("unexpected abort"); } };
+    try {
+      await extension(fixture.pi);
+      const doctor = fixture.commands.get("agy-doctor")!;
+      await doctor.handler("live", { ...context, isIdle: () => false });
+      expect(fixture.notices.at(-1)?.message).toContain("turn");
+      await doctor.handler("live", { ...context, hasPendingMessages: () => true });
+      expect(fixture.notices.at(-1)?.message).toContain("queued");
+      for (const phase of ["active", "idle"]) {
+        snapshot.mockReturnValue({ phase, busy: false, failure: "private-error" });
+        await doctor.handler("live", context);
+        expect(fixture.notices.at(-1)?.message).toContain("/agy-stop");
+      }
+      snapshot.mockReturnValue({ phase: "cleanup_failed", failure: "private-error" });
+      await doctor.handler("live", context);
+      expect(fixture.notices.at(-1)?.message).toContain("/agy-reset");
+      expect(JSON.stringify(fixture.notices)).not.toContain("private-error");
+      expect(discover).toHaveBeenCalledTimes(0); expect(stop).toHaveBeenCalledTimes(0);
+    } finally { snapshot.mockRestore(); stop.mockRestore(); discover.mockRestore(); }
+  });
+
+  test("live doctor reports progress, refreshes the shared catalog without exposing IDs or selecting a model", async () => {
+    config = { ...defaultConfig, instructions: "doctor-only-catalog" };
+    const pending = Promise.withResolvers<ProviderModelConfig[]>();
+    const discover = spyOn(ProviderRuntime.prototype, "discover").mockReturnValue(pending.promise);
+    const fixture = hostFixture(), child = hostFixture();
+    const row = liveModel("private-doctor-model");
+    try {
+      await extension(fixture.pi);
+      const checking = fixture.commands.get("agy-doctor")!.handler(" live ", fixture.context);
+      expect(fixture.notices.at(-1)?.message).toContain("no generation");
+      pending.resolve([row]); await checking;
+      expect(fixture.notices.at(-1)?.message).toContain("Models registered: 1");
+      expect(JSON.stringify(fixture.notices)).not.toContain(row.id);
+      expect(fixture.selected).toHaveLength(0);
+      await extension(child.pi);
+      expect(child.context.modelRegistry.find("omp-agy", row.id)?.id).toBe(row.id);
+      expect(discover).toHaveBeenCalledTimes(1);
+    } finally { pending.resolve([]); discover.mockRestore(); }
+  });
+
+  test("discovery commands give safe, mode-specific recovery advice, prioritizing failed cleanup", async () => {
+    const discover = spyOn(ProviderRuntime.prototype, "discover");
+    try {
+      for (const mode of ["wsl", "native"] as const) {
+        config = { ...defaultConfig, runner: { mode, cli: "/private-cli", accountDirectory: "/private-account" } };
+        const fixture = hostFixture(); await extension(fixture.pi);
+        for (const [command, args, reason, hint] of [
+          ["agy-doctor", "live", "Authentication required", mode === "native" ? "native CLI" : "/agy-login"],
+          ["agy-discover", "", "deadline exceeded", "network"],
+          ["agy-discover", "", "Private MCP bridge is not ready: authenticated initialization and tools/list are required", "HTTP MCP"],
+          ["agy-doctor", "live", "Live ACP session advertised no permitted model choices", "OMP_AGY_MODELS"],
+          ["agy", "some-model", "Authentication required; cleanup_failed", mode === "native" ? "native AGY process" : "/agy-reset"],
+          ["agy-doctor", "live", "unknown failure", "runner"],
+        ] as const) {
+          discover.mockRejectedValue(new Error(`${reason}: private-token`));
+          await fixture.commands.get(command)!.handler(args, fixture.context);
+          expect(fixture.notices.at(-1)?.level).toBe("error");
+          expect(fixture.notices.at(-1)?.message).toContain(hint);
+        }
+        expect(JSON.stringify(fixture.notices)).not.toContain("private-");
+        if (mode === "native") expect(JSON.stringify(fixture.notices)).not.toMatch(/\/agy-(login|reset)/);
+        expect(fixture.selected).toHaveLength(0);
+      }
     } finally { discover.mockRestore(); }
   });
 
@@ -192,7 +346,8 @@ describe("extension entry lifecycle", () => {
 
   test("cancelled login removes old overlays from OMP and reattaches only the canonical session display", async () => {
     const directory = mkdtempSync(join(tmpdir(), "omp-agy-login-host-"));
-    const auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), { usageProviderResolver: () => undefined });
+    const store = await SqliteAuthCredentialStore.open(join(directory, "agent.db"), { encrypt: false });
+    const auth = new AuthStorage(store, { usageProviderResolver: () => undefined });
     const registry = new ModelRegistry(auth, join(directory, "models.yml"), {
       ignoreLocalModelConfig: true, cacheDbPath: join(directory, "models.db"),
     });

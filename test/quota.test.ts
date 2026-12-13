@@ -1,5 +1,5 @@
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -250,7 +250,8 @@ describe("on-demand OMP quota provider", () => {
 
   test("real OMP auth, registry and /usage renderer retain every group window and used bar", async () => {
     const directory = mkdtempSync(join(tmpdir(), "omp-agy-quota-host-"));
-    const auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
+    const store = await SqliteAuthCredentialStore.open(join(directory, "agent.db"), { encrypt: false });
+    const auth = new AuthStorage(store, {
       usageProviderResolver: () => undefined, // Runtime registration only; never poll ambient credentials.
     });
     const registry = new ModelRegistry(auth, join(directory, "models.yml"), {
@@ -269,6 +270,8 @@ describe("on-demand OMP quota provider", () => {
       registry.registerProvider("omp-agy", { apiKey: "official-cli-session", usage: provider });
       const runtime = { session: {
         modelRegistry: registry, model: { provider: "omp-agy" }, sessionId: "quota-host-regression",
+        settings: Settings.isolated({}),
+        getSessionStats: () => ({}), // No session spend in this quota-only fixture.
         fetchUsageReports: () => auth.usage.reports(),
       } } as unknown as Parameters<typeof buildUsageReportText>[0];
       const rendered = Bun.stripANSI(await buildUsageReportText(runtime));

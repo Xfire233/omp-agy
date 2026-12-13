@@ -1,3 +1,4 @@
+import manifest from "../package.json";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import Ajv from "ajv";
@@ -504,7 +505,7 @@ emit bootId "$(<"$runtime/boot-id")"
       .onRequest(acp.methods.client.session.requestPermission, () => ({ outcome: { outcome: "cancelled" as const } }));
     connection = app.connect(acp.ndJsonStream(running.stdin, running.stdout, { maxMessageBytes: 8 * 1024 * 1024 }));
     mark("actual-acp-initialize-requested");
-    const initialized = await bounded(connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "OMP Antigravity ACP extension", version: "0.1.0" }, clientCapabilities: {} }), 60_000, "cold ACP initialize");
+    const initialized = await bounded(connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "OMP Antigravity ACP extension", version: manifest.version }, clientCapabilities: {} }), 60_000, "cold ACP initialize");
     report.initialized = { protocolVersion: initialized.protocolVersion, agentInfo: initialized.agentInfo, agentCapabilities: initialized.agentCapabilities };
     assert(initialized.protocolVersion === acp.PROTOCOL_VERSION && initialized.agentCapabilities?.mcpCapabilities?.http, "Cold ACP initialization did not confirm HTTP MCP capability");
     mark("actual-acp-initialize-confirmed");

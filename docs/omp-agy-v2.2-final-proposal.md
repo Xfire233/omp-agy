@@ -217,9 +217,9 @@ D04 的宿主体验是需要验证的目标，不是“支持 provider 就自动
 
 | 阶段 | 输入行为 | 不承诺 |
 | --- | --- | --- |
-| provider 正在流式接收 AGY | 使用宿主 live-steering claim，向同一 ACP session 发送并发 session/prompt，确认后 accept；不销毁原 producer。 | 不承诺已生成/已缓冲文本被撤回，或零毫秒生效。 |
+| provider 正在流式接收 AGY | 仅无宿主工具的激活可领取显式 live-steering claim，向同一 ACP session 发送并发 session/prompt，确认后 accept。具备宿主工具时保留 OMP 队列所有权。 | 即使当下没有 pending 工具，也不能保证发送后不会立刻出现工具请求。 |
 | OMP 执行工具、task 或显示 ask | 不在后台私自消费 OMP 队列。沿用宿主等待/中断政策，到下一 provider 边界再交付。 | 不承诺工具期间即时送达 AGY。输入可能要等待长命令或 ask。 |
-| 到达边界时原 ACP turn 仍 active | 先识别新增输入与未回填工具结果，按实际依赖和身份提交原生 steer，再返回对应结果；不能重复发已接受输入。 | 不把未知输入当已被远端接收。 |
+| 到达边界时原 ACP turn 仍 active | OMP 历史中已提交的新增 user/developer 输入按序留到下一普通 ACP 回合；回填原工具结果，继续处理本回合的 MCP。不发并发 steer。 | 不按消息角色、文本或提醒模板猜测中断意图。 |
 | 到达边界时 ACP turn 已结束 | 保留输入并明确按下一回合提交。 | 不标记为“已实时插入上一回合”。 |
 | 用户 Esc/真正取消 | 走 §7 脏断，不作为 steering 实现手段。 | 不回滚已执行工具，不自动重试。 |
 
@@ -233,7 +233,7 @@ D04 的宿主体验是需要验证的目标，不是“支持 provider 就自动
 - 同一个 ACP session 可以有多个 prompt RPC flight，但只能有一个 session event 消费者。flight 不拥有 producer；旧 flight 因 native takeover 结束/取消不必然意味着整个 turn 被用户取消。
 - 参照 RPA 机制，以该 candidate 的官方 user-message echo 或成功非取消 prompt response 确认接收；启动异步请求不算确认。一次仅有一个 candidate，避免同形文本任意跨请求匹配；若 SDK/CLI 提供更可靠关联则优先使用。
 - 正常 claim 恰好 settle 一次；只有官方确认后才 accept，确定未提交／拒绝才 reject 回宿主。**2026-11-18 用户新裁定覆盖此前“未知时 accept 出队”的批准：不改 OMP 核心，扩展隔离未知输入，禁止以 accept 冒充成功。** OMP 18.13.1 的 `LiveSteerClaim` 只有 accept/reject：前者产生成功记录，后者允许边界重送，都不能表示已发送但接收未知。未知时两者均不调用；同步持久化原会话、实际输入及身份到扩展专属 session entry，撤销能力、停止激活并报告未知。若 OMP 恢复该 pending 输入，扩展在 ACP 前阻断；用户须先手动清理 pending，再发送新输入。分支／恢复继承隔离记录；新显式输入可继续，但不把被隔离原文夹带进重建历史，不自动解除隔离或重发，不改写其他 OMP 历史／队列。
-- 未确认的已发送 candidate 与原 MCP 请求交接形成确认依赖时，立即按未知路径停止并说明依赖冲突；不一边扣住原工具请求一边等待依赖该工具的 steering response，也不靠延长超时掩盖问题。工具阶段尚未发送的输入仍走宿主边界队列；官方确认的同会话 steering 保留。
+- OMP 适配器在有宿主工具的激活上不提交实时 candidate，从发送前排除工具和回执互等。无工具激活仍须凭官方回执确认，真实中断或到期仍按 UNKNOWN 隔离，不重发。
 - ACP SDK 的某个单次 prompt context 超时可能触发 session/cancel。所有活跃 flights 使用 session/turn-owned 生命周期；本地确认等待超时不能被误认为无害的“仅取消这一条请求”。
 - provider 返回 toolUse 前结束本次 live-steering consumer，并把 accepted/deferred 状态交给宿主原通道记账。返回后不继续调用保存的 claim 对象，因为宿主已快照数组；工具期间不启动第二个抢队列线程。
 - 宿主支持的 live channel 可能延后含图片或非 user 的输入。对于此类输入如实显示阶段/能力限制，不丢附件，不用文本替换宣称无损实时。D12 不扩展为任意模态全阶段实时。

@@ -3,7 +3,7 @@ import type { SourceInfo } from '@oh-my-pi/pi-coding-agent';
 import { CallToolResultSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { TrustedResult } from './results.ts';
 
-/** Version-pinned comparison with OMP 18.13.1 mcp/tool-bridge.buildResult.
+/** Compare with the visible OMP mcp/tool-bridge.buildResult projection.
  * This is only a guard against reviving raw data that a host hook/pruner replaced;
  * outgoing MCP data comes from the trusted raw envelope, never this rendering.
  */
@@ -40,7 +40,11 @@ function hostProjection(result: CallToolResult): (TextContent | ImageContent)[] 
  * Filesystem extension origins are excluded even if named with an MCP prefix.
  */
 export function encodeHostToolResult(result: ToolResultMessage, source: SourceInfo | undefined): TrustedResult {
-  const native: TrustedResult = { source: 'content', content: result.content, isError: result.isError };
+  const content = result.content;
+  if (!content.every(block => block.type === 'text' || block.type === 'image')) {
+    throw new Error('Unsupported OMP tool result media. Only text and images can be returned; effects may already exist.');
+  }
+  const native: TrustedResult = { source: 'content', content, isError: result.isError };
   if (source?.source !== 'mcp' || source.path !== `<mcp:${result.toolName}>`) return native;
   const details = result.details;
   if (details === null || typeof details !== 'object' || Array.isArray(details)) return native;
@@ -55,7 +59,7 @@ export function encodeHostToolResult(result: ToolResultMessage, source: SourceIn
     ...(record.isError !== undefined ? { isError: record.isError } : {}),
   });
   if (!parsed.success) throw new Error('Trusted host MCP result is outside the supported result schema; effects may already exist');
-  const visible = result.content.map(block => block.type === 'text'
+  const visible = content.map(block => block.type === 'text'
     ? { type: 'text', text: block.text }
     : { type: 'image', data: block.data, mimeType: block.mimeType });
   // The final host result is authoritative. Hooks/spill/pruning may replace content

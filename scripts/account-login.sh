@@ -1,13 +1,25 @@
 #!/usr/bin/bash -p
-# Linux entrypoint; the WSL launcher must preserve the terminal on FDs 0/1/2
-# and use bash -p if it stages this source rather than executing the script.
+# Standalone uses the terminal on FDs 0/1/2. OMP sources this with bash -p,
+# preserving stdin and stdout and using stderr only for startup notification.
 set -euo pipefail
 umask 077
 export PATH=/usr/bin:/bin
 
 fail() { printf 'omp-agy login: %s\n' "$2" >&2; exit "$1"; }
+# Wrapper-only statuses mirrored by ACCOUNT_LOGIN_EXIT in src/account-login.ts.
+readonly registry_locked=75 activation_present=76
+if [[ $# == 1 && $1 == --omp-startup && ${BASH_SOURCE[0]} != "$0" ]]; then
+  shift
+  # Keep only the readiness marker on the startup pipe. Report a failed tty
+  # open to inherited stdout; never start auth with the pipe attached.
+  exec 3>&2 2>&1
+  [[ -p /proc/self/fd/3 ]] || fail 70 'expected a startup pipe'
+  exec 2>/dev/tty || fail 64 'cannot attach stderr to the controlling terminal'
+  printf '%s\n' 'OMP_AGY_LOGIN_READY' >&3 || fail 70 'could not signal startup readiness'
+  exec 3>&-
+fi
 (( $# == 0 )) || fail 64 'no arguments are accepted'
-[[ -t 0 && -t 1 && -t 2 ]] || fail 64 'a foreground interactive terminal is required (no pipes or capture)'
+[[ -t 0 && -t 1 && -t 2 ]] || fail 64 'stdin, stdout and stderr must all be attached to an interactive terminal (no pipes or redirection)'
 [[ $UID == "$EUID" && $UID != 0 && $(/usr/bin/id -un) == agy && ${WSL_DISTRO_NAME:-} == omp-agy-wsl ]] ||
   fail 70 'expected WSL distribution omp-agy-wsl and non-root user agy'
 IFS= read -r kernel < /proc/sys/kernel/osrelease || fail 70 'cannot verify the Linux kernel'
@@ -69,17 +81,19 @@ fi
 exec 9< "$lock" || fail 70 'cannot open registry.lock'
 [[ ! -L $lock && $lock -ef /proc/$$/fd/9 && $(/usr/bin/stat -Lc '%u:%a:%h' -- /proc/$$/fd/9) == "$UID:600:1" ]] ||
   fail 70 'unsafe registry.lock (must have mode 0600 and no other links)'
-if /usr/bin/flock --exclusive --nonblock --conflict-exit-code 75 9; then
+if /usr/bin/flock --exclusive --nonblock --conflict-exit-code "$registry_locked" 9; then
   :
-elif (( $? == 75 )); then
-  fail 75 'registry busy; wait for another login, activation startup or cleanup to finish, then retry'
+elif (( $? == registry_locked )); then
+  fail "$registry_locked" 'registry lock is held; wait for another login, activation startup or cleanup to finish, then retry /agy-login'
 else
   fail 70 'could not lock the activation registry'
 fi
 
+# Keep this final check under the same lock as the login; leave identity
+# checks and recovery to /agy-reset instead of classifying entries here.
 shopt -s nullglob
 for entry in "$registry"/activation.*; do
-  fail 75 'an activation entry exists; stop its owning OMP session normally and inspect any remaining entry before retrying. Login does not recover, remove or kill anything.'
+  fail "$activation_present" 'an activation entry exists (active or stale); if its owning OMP session is still running, close it normally. If the entry remains, run /agy-reset from an idle OMP session, then retry /agy-login only if recovery succeeds.'
 done
 
 # Use the official SSH/manual OAuth flow, not --remote-control/--remote-agent.
@@ -105,14 +119,21 @@ printf '%s\n' \
 # Keep the same lock through the optional second launch; no account state or
 # output is inspected, and a CLI error/cancel is not retried automatically.
 # A native exit code (even 0) does not prove that sign-in happened.
-if "${launch[@]}"; then
-  printf '\n%s' 'omp-agy login: If logout closed AGY, type r then Enter to reopen it. Otherwise press Enter to finish. Never paste a URL or code here: ' >&2
-  if IFS= read -rs reply && [[ $reply == r ]]; then
-    printf '\n' >&2
-    exec "${launch[@]}"
-  fi
+run_cli() {
+  local status=0
+  "${launch[@]}" || status=$?
+  case $status in
+    "$registry_locked"|"$activation_present") fail 1 "native AGY exited ($status); login was not verified" ;;
+    0) return 0 ;;
+    *) exit "$status" ;;
+  esac
+}
+run_cli
+printf '\n%s' 'omp-agy login: If logout closed AGY, type r then Enter to reopen it. Otherwise press Enter to finish. Never paste a URL or code here: ' >&2
+if IFS= read -rs reply && [[ $reply == r ]]; then
   printf '\n' >&2
-  exit 0
+  run_cli
 else
-  exit "$?"
+  printf '\n' >&2
 fi
+exit 0

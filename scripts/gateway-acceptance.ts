@@ -1,3 +1,4 @@
+import manifest from "../package.json";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
@@ -149,7 +150,7 @@ async function main(): Promise<void> {
       probes.push({ name: `preinitialize-discover-${typeof id}-${String(id) || "empty"}-${authorization ?? "missing"}`, path: "/mcp", body: rpc(id, "server/discover"), authorization, expectedStatus: 200, discoveryId: id });
     }
     for (const method of ["initialize", "tools/list", "tools/call"]) for (const authorization of [undefined, "wrong"] as const) {
-      const params = method === "initialize" ? { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "omp-agy-gateway-acceptance", version: "0.1.0" } } : method === "tools/call" ? { name: "read", arguments: { path: "not-executed" } } : {};
+      const params = method === "initialize" ? { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "omp-agy-gateway-acceptance", version: manifest.version } } : method === "tools/call" ? { name: "read", arguments: { path: "not-executed" } } : {};
       probes.push({ name: `${method}-${authorization ?? "missing"}-bearer`, path: "/mcp", body: rpc(`denied-${method}`, method, params), authorization, expectedStatus: 401 });
     }
     probes.push(
@@ -196,7 +197,7 @@ async function main(): Promise<void> {
       .onNotification(acp.methods.client.session.update, ({ params }) => { const kind = params.update.sessionUpdate; updates[kind] = (updates[kind] ?? 0) + 1; })
       .onRequest(acp.methods.client.session.requestPermission, () => ({ outcome: { outcome: "cancelled" as const } }));
     connection = app.connect(acp.ndJsonStream(running.stdin, running.stdout, { maxMessageBytes: 8 * 1024 * 1024 }));
-    const initialized = await bounded(connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "OMP Antigravity ACP extension", version: "0.1.0" }, clientCapabilities: {} }), 60_000, "Actual ACP initialize");
+    const initialized = await bounded(connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "OMP Antigravity ACP extension", version: manifest.version }, clientCapabilities: {} }), 60_000, "Actual ACP initialize");
     assert(initialized.protocolVersion === acp.PROTOCOL_VERSION && initialized.agentCapabilities?.mcpCapabilities?.http, "Actual ACP agent did not advertise HTTP MCP capability");
     const session = await bounded(connection.agent.request(acp.methods.agent.session.new, { cwd: prepared.workspace, mcpServers: [] }), 60_000, "Actual ACP session/new");
     sessionId = session.sessionId;
@@ -280,7 +281,7 @@ async function wrongPrivateBearer(output: string): Promise<void> {
       .onNotification(acp.methods.client.session.update, ({ params }) => { const kind = params.update.sessionUpdate; updates[kind] = (updates[kind] ?? 0) + 1; })
       .onRequest(acp.methods.client.session.requestPermission, () => ({ outcome: { outcome: "cancelled" as const } }));
     connection = app.connect(acp.ndJsonStream(running.stdin, running.stdout, { maxMessageBytes: 8 * 1024 * 1024 }));
-    const initialized = await bounded(connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "OMP Antigravity ACP extension", version: "0.1.0" }, clientCapabilities: {} }), 60_000, "Wrong-private-bearer ACP initialize");
+    const initialized = await bounded(connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "OMP Antigravity ACP extension", version: manifest.version }, clientCapabilities: {} }), 60_000, "Wrong-private-bearer ACP initialize");
     report.initialized = { protocolVersion: initialized.protocolVersion, agentInfo: initialized.agentInfo };
     const started = performance.now();
     let sessionSucceeded = false;

@@ -1,8 +1,9 @@
 import * as acp from "@agentclientprotocol/sdk";
+import manifest from "../package.json";
 import { createBridge, type Bridge, type PendingCall } from "./bridge.ts";
 import type { ToolDefinition } from "./catalog.ts";
 import { bootstrapRunner, DEFAULT_RUNNER_CONFIG, validateHostSystemPrompt, type PreparedRunner, type RunningRunner, type CleanupReport, type RunnerFactory } from "./runner.ts";
-import { discoveryConfig, ThinkingSelectionError, type SessionConfig, type SteeringReceipt, type ThoughtOptions } from "./protocol.ts";
+import { discoveryConfig, sessionSelector, ThinkingSelectionError, type SessionConfig, type SteeringReceipt, type ThoughtOptions } from "./protocol.ts";
 import type { TrustedResult } from "./results.ts";
 import { debugEvent, type DebugContext, type DebugObserver } from "./debug.ts";
 
@@ -15,6 +16,7 @@ interface Candidate {
   echo: string;
   echoMismatch: boolean;
   deadlineAt: number;
+  toolHandoff?: boolean;
   receipt?: SteeringReceipt;
   settled: boolean;
   acknowledged: boolean;
@@ -51,18 +53,11 @@ interface WindowObservation {
   settleAt?: number;
   invalid?: boolean;
 }
-function windowModelSelector(options: acp.SessionConfigOption[]) {
-  let selector: Extract<acp.SessionConfigOption, { type: "select" }> | undefined;
-  for (const option of options) {
-    if (option.category !== "model" && option.id !== "model") continue;
-    if (selector || option.type !== "select") return undefined;
-    selector = option;
-  }
-  return selector;
-}
 function confirmsWindowModel(options: acp.SessionConfigOption[], observation: WindowObservation): boolean {
-  const selector = windowModelSelector(options);
-  return selector?.id === observation.configId && selector.currentValue === observation.model;
+  try {
+    const selector = sessionSelector(options, "model");
+    return selector?.configId === observation.configId && selector.currentValue === observation.model;
+  } catch { return false; } // Invalid notifications are not transition evidence.
 }
 
 /** Merge only structured identities; human-readable titles and raw arguments never authorize. */
@@ -116,7 +111,8 @@ export class SessionController {
   phase: "starting" | "idle" | "active" | "stopping" | "stopped" | "cleanup_failed" = "starting";
   failure?: Error;
   private connection?: acp.ClientConnection;
-  private configOptions: acp.SessionConfigOption[] = [];
+  private modelConfigId?: string;
+  private modelError?: Error;
   private thoughtOptions?: ThoughtOptions;
   private thoughtError?: ThinkingSelectionError;
   private selectingConfig = false;
@@ -199,7 +195,7 @@ export class SessionController {
         if (controller.phase !== "stopping" && controller.phase !== "stopped" && controller.phase !== "cleanup_failed") void controller.fail(new Error("ACP connection closed unexpectedly; no automatic replay"));
       });
       const initialized = await controller.setupRequest(() => controller.connection!.agent.request(acp.methods.agent.initialize, {
-        protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "Antigravity ACP bridge", version: "0.1.0" },
+        protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "omp-agy", title: "Antigravity ACP bridge", version: manifest.version },
         clientCapabilities: {},
       }), signal);
       if (initialized.protocolVersion !== acp.PROTOCOL_VERSION) throw new Error(`Unsupported ACP protocol version ${initialized.protocolVersion}`);
@@ -217,14 +213,13 @@ export class SessionController {
         ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}),
       }), signal);
       controller.sessionId = session.sessionId;
-      controller.configOptions = session.configOptions ?? [];
-      controller.refreshModels();
+      controller.refreshModels(session.configOptions ?? []);
+      if (controller.modelError) throw controller.modelError;
       if (observeWindows) {
         controller.windowDiscovery = true;
         controller.discoverySignal = signal;
-        const selector = windowModelSelector(controller.configOptions);
-        if (selector && controller.earlyWindowUpdates) {
-          controller.windowObservation = { model: selector.currentValue, configId: selector.id };
+        if (controller.modelConfigId && controller.selectedModel && controller.earlyWindowUpdates) {
+          controller.windowObservation = { model: controller.selectedModel, configId: controller.modelConfigId };
           for (const notification of controller.earlyWindowUpdates) controller.observeWindowUpdate(notification);
         }
         controller.earlyWindowUpdates = undefined;
@@ -278,37 +273,29 @@ export class SessionController {
     }
   }
 
-  private modelSelector(): Extract<acp.SessionConfigOption, { type: "select" }> | undefined {
-    const option = this.configOptions.find(option => option.category === "model" || option.id === "model");
-    return option?.type === "select" ? option : undefined;
-  }
-  private refreshModels(): void {
-    const selector = this.modelSelector();
-    const options = selector?.options.flatMap(option => "options" in option ? option.options : [option]) ?? [];
-    this.models = options.filter(option => !this.config.allowedModels || this.config.allowedModels.includes(option.value))
+  // The pinned ACP SDK exposes configOptions, not a legacy session model RPC.
+  get selectorMode(): "config" | "legacy" | "none" { return this.modelConfigId ? "config" : "none"; }
+
+  private refreshModels(options: acp.SessionConfigOption[]): void {
+    let selector: ThoughtOptions | undefined;
+    this.modelError = undefined;
+    try { selector = sessionSelector(options, "model"); }
+    catch (error) { this.modelError = errorOf(error); }
+    this.models = (selector?.options ?? []).filter(option => !this.config.allowedModels || this.config.allowedModels.includes(option.value))
       .map(option => ({ id: option.value, name: option.name }));
-    if (this.selectedModel !== selector?.currentValue) {
+    if (this.modelConfigId !== selector?.configId || this.selectedModel !== selector?.currentValue) {
       this.contextUsage = undefined;
       this.generatedModel = undefined;
     }
+    this.modelConfigId = selector?.configId;
     this.selectedModel = selector?.currentValue;
     this.thoughtOptions = undefined;
     this.thoughtError = undefined;
-    for (const option of this.configOptions) {
-      if (option.category !== "thought_level" && option.id !== "thought_level") continue;
-      if (this.thoughtOptions || this.thoughtError || option.type !== "select") {
-        this.thoughtError = new ThinkingSelectionError("ACP thought selector is ambiguous or is not a select option");
-        this.thoughtOptions = undefined;
-        continue;
-      }
-      const options = option.options.flatMap(entry => "options" in entry ? entry.options : [entry])
-        .map(entry => ({ value: entry.value, name: entry.name }));
-      const values = new Set<string>();
-      for (const entry of options) {
-        if (values.has(entry.value)) this.thoughtError = new ThinkingSelectionError(`ACP thought selector '${option.id}' advertises duplicate value '${entry.value}'`);
-        values.add(entry.value);
-      }
-      this.thoughtOptions = { configId: option.id, currentValue: option.currentValue, options };
+    if (!selector) return;
+    try { this.thoughtOptions = sessionSelector(options, "thought_level"); }
+    catch (error) {
+      if (!(error instanceof ThinkingSelectionError)) throw error;
+      this.thoughtError = error;
     }
   }
   async selectModel(id: string): Promise<void> {
@@ -323,24 +310,34 @@ export class SessionController {
   private async selectModelOption(id: string, signal?: AbortSignal, force = false, observation?: WindowObservation): Promise<void> {
     signal?.throwIfAborted();
     if (this.phase !== "idle") throw new Error("ACP model selection requires an idle activation");
+    if (this.modelError) throw this.modelError;
     if (!this.models.some(model => model.id === id)) throw new Error(`Model '${id}' is not advertised by this live ACP session`);
-    const selector = this.modelSelector();
-    if (!selector || !this.connection) throw new Error("ACP model selector unavailable");
-    if (!force && selector.currentValue === id) return;
+    const configId = this.modelConfigId;
+    if (!configId || !this.connection) throw new Error("ACP model selector unavailable");
+    if (!force && this.selectedModel === id) return;
     if (!observation) {
       this.contextUsage = undefined;
       this.generatedModel = undefined;
       this.wake();
     }
+    // A timeout or transport rejection leaves the remote state unknown. Do not
+    // let the previous model satisfy a later no-op selection in that case.
+    this.selectedModel = undefined;
+    this.thoughtOptions = undefined;
+    this.thoughtError = undefined;
     const response = await this.setupRequest(combined => this.connection!.agent.request(acp.methods.agent.session.setConfigOption, {
-      sessionId: this.sessionId, configId: selector.id, value: id,
+      sessionId: this.sessionId, configId, value: id,
     }, signal ? { cancellationSignal: combined, stopWaitingOnCancel: true } : undefined), signal);
     signal?.throwIfAborted();
     this.setupAbort.signal.throwIfAborted();
     if (observation && !confirmsWindowModel(response.configOptions, observation)) throw new Error("ACP window transition was not confirmed");
-    this.configOptions = response.configOptions;
-    this.refreshModels();
-    if (this.selectedModel !== id || !this.models.some(model => model.id === id)) throw new Error(`ACP did not confirm model '${id}'; no fallback was selected`);
+    this.refreshModels(response.configOptions);
+    if (this.modelError) throw this.modelError;
+    if (this.modelConfigId !== configId || this.selectedModel !== id || !this.models.some(model => model.id === id)) {
+      this.selectedModel = undefined;
+      this.thoughtOptions = undefined;
+      throw new Error(`ACP did not confirm model '${id}'; no fallback was selected`);
+    }
   }
 
   get thinking(): ThoughtOptions | undefined {
@@ -354,6 +351,8 @@ export class SessionController {
   async discoverModelOptions(): Promise<AdvertisedModel[]> {
     if (this.phase !== "idle") throw new Error("ACP model discovery requires an idle activation");
     if (this.selectingConfig) throw new Error("ACP configuration selection is already in progress");
+    if (this.modelError) throw this.modelError;
+    if (!this.models.length) throw new Error("Live ACP session advertised no permitted model choices");
     // Model selection replaces the live list; iterate only the initially permitted inventory.
     const models = this.models.map(model => ({ id: model.id, name: model.name }));
     const signal = this.discoverySignal;
@@ -385,7 +384,7 @@ export class SessionController {
       if (ids.length < 2 || alternate === undefined || initial.invalid) return true;
       let current = { id: initial.model, size: await this.observeWindowStep(initial, deadline, signal) };
       const move = async (id: string, expectedSize?: number) => {
-        if (this.windowObservation?.invalid || this.selectedModel !== current.id || this.modelSelector()?.id !== initial.configId || id === current.id) {
+        if (this.windowObservation?.invalid || this.selectedModel !== current.id || this.modelConfigId !== initial.configId || id === current.id) {
           throw new Error("ACP lost its observed window baseline");
         }
         attemptedSwitch = true;
@@ -488,6 +487,7 @@ export class SessionController {
       if (!thought || !this.connection) throw new ThinkingSelectionError(`ACP thought selector unavailable; cannot select '${value}'`);
       if (!thought.options.some(option => option.value === value)) throw new ThinkingSelectionError(`Thought level '${value}' is not advertised by this live ACP model`);
       const model = this.selectedModel;
+      const modelConfigId = this.modelConfigId;
       if (!model || !this.models.some(option => option.id === model)) throw new ThinkingSelectionError("ACP model is not confirmed for thinking selection");
       if (thought.currentValue === value) return;
       this.windowObservation = undefined;
@@ -496,10 +496,13 @@ export class SessionController {
         const response = await this.setupRequest(() => this.connection!.agent.request(acp.methods.agent.session.setConfigOption, {
           sessionId: this.sessionId, configId: thought.configId, value,
         }));
-        this.configOptions = response.configOptions;
-        this.refreshModels();
+        this.refreshModels(response.configOptions);
+        if (this.modelConfigId !== modelConfigId || this.selectedModel !== model || !this.models.some(option => option.id === model)) {
+          this.selectedModel = undefined;
+          this.thoughtOptions = undefined;
+          throw new ThinkingSelectionError(`ACP did not preserve model '${model}' during thinking selection`);
+        }
         const confirmed = this.thinking;
-        if (this.selectedModel !== model || !this.models.some(option => option.id === model)) throw new ThinkingSelectionError(`ACP did not preserve model '${model}' during thinking selection`);
         if (!confirmed || confirmed.configId !== thought.configId || confirmed.currentValue !== value || !confirmed.options.some(option => option.value === value)) {
           throw new ThinkingSelectionError(`ACP did not confirm thought level '${value}'; no fallback was selected`);
         }
@@ -593,7 +596,7 @@ export class SessionController {
       if (candidate.settled) return;
       const remaining = candidate.deadlineAt - performance.now();
       if (remaining > 0) timer = setTimeout(checkReceipt, remaining);
-      else this.uncertain(candidate, new Error("Native steering receipt is uncertain: no official echo or successful response within the confirmation idle window without official session text/thought progress"));
+      else this.expireReceipt(candidate);
     };
     timer = setTimeout(checkReceipt, window);
     candidate.cancelDeadline = () => clearTimeout(timer);
@@ -608,6 +611,9 @@ export class SessionController {
   }
   private acknowledge(candidate: Candidate): void {
     if (candidate.settled) return;
+    // Even if the event loop has not run the timer yet, a parked MCP handoff
+    // must not accept evidence observed after its frozen deadline.
+    if (candidate.toolHandoff && performance.now() >= candidate.deadlineAt) { this.expireReceipt(candidate); return; }
     candidate.settled = true; candidate.acknowledged = true; candidate.cancelDeadline?.();
     this.candidate = undefined;
     this.counters.steeringAccepted++;
@@ -625,9 +631,19 @@ export class SessionController {
     this.counters.steeringUncertain++; candidate.reject(failure);
     this.candidate = undefined; void this.fail(new Error(`${failure.message}. Sent input may have been applied; activation stopped. Input is not confirmed delivered. No automatic AGY replay.`));
   }
-  guardToolHandoff(): void {
+  private expireReceipt(candidate: Candidate): void {
+    this.uncertain(candidate, new Error(candidate.toolHandoff
+      ? "Native steering receipt is uncertain at MCP tool handoff: no official echo or successful response before the confirmation deadline while the next MCP request was held"
+      : "Native steering receipt is uncertain: no official echo or successful response within the confirmation idle window without official session text/thought progress"));
+  }
+  /** Keep new MCP work queued while allowing an independently arriving receipt to settle. */
+  freezeReceiptForToolHandoff(): void {
     const candidate = this.candidate;
-    if (candidate && !candidate.settled) this.uncertain(candidate, new Error("Native steering receipt is uncertain at MCP tool handoff: the sent prompt has no official echo or successful response, and awaiting its receipt would block the original MCP result needed to make progress"));
+    if (!candidate || candidate.toolHandoff) return;
+    // Keep the existing deadline, not a fresh wait. A receipt may itself need
+    // the queued MCP result; subsequent output cannot keep that cycle alive.
+    candidate.toolHandoff = true;
+    if (performance.now() >= candidate.deadlineAt) this.expireReceipt(candidate);
   }
 
   private update(notification: acp.SessionNotification): void {
@@ -641,8 +657,8 @@ export class SessionController {
       }
       this.observeWindowUpdate(notification);
       if (this.windowDiscovery && notification.sessionId !== this.sessionId) return;
-      // Use RPC responses as the live config snapshot throughout dedicated discovery, including fallback.
-      if (this.windowDiscovery && this.selectingConfig) return;
+      // Only the response can commit a selection; an early notification cannot confirm a failed RPC.
+      if (this.selectingConfig && (this.windowDiscovery || kind === "config_option_update") && notification.sessionId === this.sessionId) return;
     }
     if (this.sessionId && notification.sessionId !== this.sessionId) { void this.fail(new Error("ACP session notification identity mismatch")); return; }
     const update = notification.update;
@@ -652,7 +668,7 @@ export class SessionController {
         // The generation display is separate from empty-session window observations.
         if (this.selectingConfig || !this.selectedModel || this.generatedModel !== this.selectedModel || (this.phase !== "active" && this.phase !== "idle")) return;
         this.contextUsage = { used: update.used, size: update.size, cost: update.cost }; this.wake(); return;
-      case "config_option_update": this.configOptions = update.configOptions; this.refreshModels(); this.wake(); return;
+      case "config_option_update": this.refreshModels(update.configOptions); this.wake(); return;
       case "tool_call": case "tool_call_update":
         if (this.phase === "active") this.recordTool(update);
         return;
@@ -673,7 +689,7 @@ export class SessionController {
         // ACP content updates belong to the session, not a prompt flight. The target
         // may settle the old RPC while its model output is still streaming. Progress
         // extends receipt idleness but never acknowledges delivery of the candidate.
-        if (this.candidate && update.content.type === "text" && update.content.text.length) {
+        if (this.candidate && !this.candidate.toolHandoff && update.content.type === "text" && update.content.text.length) {
           this.candidate.deadlineAt = performance.now() + (this.config.steeringConfirmationMs ?? 30_000);
         }
         if (update.content.type === "text") this.enqueue({ type: update.sessionUpdate === "agent_thought_chunk" ? "thinking" : "text", text: update.content.text });
@@ -721,7 +737,11 @@ export class SessionController {
     return response;
   }
 
-  takeNext(): PendingCall | undefined { return this.phase === "active" && !this.failure ? this.bridge.takeNext() : undefined; }
+  takeNext(): PendingCall | undefined {
+    if (this.phase !== "active" || this.failure) return;
+    if (this.candidate && this.bridge.pendingCount) { this.freezeReceiptForToolHandoff(); return; }
+    return this.bridge.takeNext();
+  }
   complete(id: string, result: TrustedResult): Promise<void> { return this.bridge.complete(id, result); }
   finishTurn(): Exclude<acp.StopReason, "cancelled"> {
     if (this.phase !== "active" || this.flights.size || this.candidate || this.events.length || this.bridge.pendingCount) throw new Error("ACP turn has not drained");

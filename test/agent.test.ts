@@ -9,7 +9,7 @@ const tools: ToolDefinition[] = [{ name: "display/greet", description: "Returns 
 const greeting = { source: "content", isError: false, content: [{ type: "text", text: "Hello Ada" }] } satisfies TrustedResult;
 
 /** Both SDKs and the production controller/bridge are real. Only the producer is replaced. */
-function fakeRunner() {
+function fakeRunner(steering?: { queued: Promise<void>; permitEcho: Promise<void> }) {
   const sessionId = "standalone-fixture-session";
   const evidence: RunnerEvidence = { generation: "standalone-fixture", version: "fixture", workspace: "/fixture",
     gateway: "127.0.0.1", sourceAddress: "127.0.0.1", distribution: "", user: "", uid: 0, gid: 0, groups: "", home: "", cli: "",
@@ -19,12 +19,14 @@ function fakeRunner() {
   const toAgent = new TransformStream<Uint8Array, Uint8Array>();
   const toHost = new TransformStream<Uint8Array, Uint8Array>();
   const exited = Promise.withResolvers<number>();
+  const owner = Promise.withResolvers<acp.PromptResponse>();
   let stops = 0;
   let stopPromise: Promise<CleanupReport> | undefined;
   let peer: acp.AgentConnection | undefined;
   let mcp: Client | undefined;
   const stop = () => stopPromise ??= (async () => {
     stops++;
+    owner.resolve({ stopReason: "cancelled" });
     peer?.close();
     await mcp?.close();
     exited.resolve(0);
@@ -51,6 +53,23 @@ function fakeRunner() {
             options: [{ value: "fixture-model", name: "Fixture" }],
           }] }))
           .onRequest(acp.methods.agent.session.prompt, async ({ params, client }) => {
+            if (steering) {
+              const [first] = params.prompt;
+              if (first?.type === "text" && first.text === "Please greet Ada") return owner.promise;
+              const prompt = "Replace the greeting task";
+              expect(params.prompt).toEqual([{ type: "text", text: prompt }]);
+              const tool = mcp!.callTool({ name: aliases[0]!, arguments: { name: "Ada" } });
+              void tool.catch(() => {});
+              await steering.queued;
+              await client.notify(acp.methods.client.session.update, { sessionId,
+                update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Tool queued before echo" } } });
+              await steering.permitEcho;
+              await client.notify(acp.methods.client.session.update, { sessionId,
+                update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: prompt } } });
+              expect((await tool).content).toEqual(greeting.content);
+              owner.resolve({ stopReason: "cancelled" });
+              return { stopReason: "end_turn" };
+            }
             expect(params.prompt).toEqual([{ type: "text", text: "Please greet Ada" }]);
             const options = [{ optionId: "allowed", name: "Allow once", kind: "allow_once" },
               { optionId: "denied", name: "Reject once", kind: "reject_once" }] as const;
@@ -128,4 +147,35 @@ test("breaking the receive iterator revokes pending tool work and closes the ada
     expect(() => agent.send("Do not replay")).toThrow("stopped");
   } finally { await agent.close(); }
   expect(runner.stops).toBe(1);
+}, 10_000);
+
+test("standalone receive keeps MCP queued until a late official steering echo", async () => {
+  const queued = Promise.withResolvers<void>(); const permitEcho = Promise.withResolvers<void>();
+  const runner = fakeRunner({ queued: queued.promise, permitEcho: permitEcho.promise });
+  let dispatched = 0; let accepted = 0;
+  const agent = await Agent.open({ bootstrap: runner.bootstrap, tools, signal: AbortSignal.timeout(4000),
+    debug: { enabled: true, event(name) {
+      if (name === "mcp.call.queued") queued.resolve();
+      if (name === "mcp.call.dispatched") dispatched++;
+    } },
+  });
+  try {
+    agent.send("Please greet Ada", { signal: AbortSignal.timeout(4000) });
+    const receipt = agent.steer("Replace the greeting task", { onReceived() { accepted++; } });
+    void receipt.catch(() => {});
+    const updates = agent.receive();
+    expect((await updates.next()).value).toEqual({ type: "thinking", text: "Tool queued before echo" });
+    expect(dispatched).toBe(0);
+    expect(accepted).toBe(0);
+    permitEcho.resolve();
+    const next = (await updates.next()).value;
+    expect(next).toMatchObject({ type: "tool_call", call: { name: "display/greet", arguments: { name: "Ada" } } });
+    if (!next || next.type !== "tool_call") throw new Error("Expected MCP tool handoff");
+    await receipt;
+    expect(accepted).toBe(1);
+    expect(dispatched).toBe(1);
+    await agent.complete(next.call.id, greeting);
+    expect((await updates.next()).value).toEqual({ type: "done", stopReason: "end_turn" });
+    expect((await updates.next()).done).toBe(true);
+  } finally { queued.resolve(); permitEcho.resolve(); await agent.close(); }
 }, 10_000);

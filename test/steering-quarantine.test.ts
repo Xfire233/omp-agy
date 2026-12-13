@@ -5,29 +5,32 @@ import { LiveSteeringChannel } from "@oh-my-pi/pi-agent-core/live-steering";
 import { SessionController } from "../src/controller.ts";
 import { ProviderRuntime, type SteeringQuarantineRecord } from "../src/provider.ts";
 import { readConfig } from "../src/config.ts";
+import { boundary, bounded, createBoundaryFixture, initial as boundaryOwner, sessionId as boundarySession } from "./helpers/boundary-steering.ts";
 interface Flight { promise: Promise<PromptResponse>; resolve(response: PromptResponse): void }
-interface ControllerSeam { connection: { agent: { request(): Promise<PromptResponse>; notify(): Promise<void> }; close(): void }; flights: Map<number, Promise<void>> }
+interface ControllerSeam { connection: { agent: { request(): Promise<PromptResponse>; notify(): Promise<void> }; close(): void } }
 
 const initial: UserMessage = { role: "user", content: "controlled owner", timestamp: 0 };
-const unknown: UserMessage = { role: "user", content: "controlled receipt depends on original MCP result", timestamp: 1 };
+const unknown: UserMessage = { role: "user", content: "previously sent unconfirmed live steering", timestamp: 1 };
 const model: Model = { id: "gemini-4-argon", name: "Controlled no-generation", identity: { class: "unknown" }, compat: undefined,
   api: "omp-agy-acp", provider: "omp-agy", baseUrl: "acp://fixture", reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 400000, maxTokens: 8192 };
 const record: SteeringQuarantineRecord = { version: 1, sessionId: "origin-host", messages: [unknown], reason: "no official receipt", recordedAt: 2 };
+const disconnect = "Controlled ACP disconnect after sending live steering";
 
 function unknownReceiptActivation(stop: () => Promise<void> = async () => {}) {
   const flights: Flight[] = [];
-  const state: { pending: number; revoked: boolean; live?: SessionController } = { pending: 0, revoked: false };
+  const state: { revoked: boolean; live?: SessionController } = { revoked: false };
   const open = spyOn(SessionController, "open").mockImplementation(async (config, _tools, callbacks = {}) => {
     const controller = Reflect.construct(SessionController, [config, callbacks]) as SessionController;
     const seam = controller as unknown as ControllerSeam;
     seam.connection = { agent: { request() {
       const flight = Promise.withResolvers<PromptResponse>(); flights.push(flight);
-      if (flights.length === 2) state.pending = 1;
+      // This is an actual sent live candidate in a tool-free activation, not committed history.
+      if (flights.length === 2) flight.reject(new Error(disconnect));
       return flight.promise;
     }, async notify() {} }, close() {} };
     // Replace external bridge/runner lifecycles only; provider and controller own UNKNOWN.
-    controller.bridge = { beginTurn() {}, get pendingCount() { return state.pending; }, async revoke() { state.revoked = true; state.pending = 0; } } as unknown as SessionController["bridge"];
+    controller.bridge = { beginTurn() {}, pendingCount: 0, async revoke() { state.revoked = true; } } as unknown as SessionController["bridge"];
     controller.runner = { evidence: { version: "1.5.10", workers: [] }, async stop() {
       await stop(); return { status: "stopped", generation: "no-generation", workers: [], errors: [] };
     } } as unknown as SessionController["runner"];
@@ -39,7 +42,7 @@ function unknownReceiptActivation(stop: () => Promise<void> = async () => {}) {
   return { open, flights, state };
 }
 
-test("sent live input at MCP receipt dependency terminates unknown without host acceptance or AGY replay", async () => {
+test("a sent tool-free live claim that disconnects before receipt is UNKNOWN without host acceptance or replay", async () => {
   const { open, flights, state } = unknownReceiptActivation();
   let taken = false;
   const channel = new LiveSteeringChannel({ async wait() {}, async take() { if (taken) return []; taken = true; return [unknown]; }, async toProvider() { return [unknown]; } });
@@ -47,7 +50,6 @@ test("sent live input at MCP receipt dependency terminates unknown without host 
   runtime.onUncertainSteering = value => { records.push(value); };
   try {
     const first = await runtime.stream(model, { messages: [initial] }, { sessionId: "controlled-host", liveSteering: channel }).result();
-    const sent = flights.length;
     expect(runtime.syncSteeringQuarantine(records, "different-host")).toBe(true);
     // An empty current-branch snapshot cannot erase a live UNKNOWN that was
     // reported to the host but has not been observed in persisted history.
@@ -55,11 +57,11 @@ test("sent live input at MCP receipt dependency terminates unknown without host 
     const dirty = await runtime.stream(model, { messages: [initial] }, { sessionId: "controlled-host" }).result();
     expect(dirty.errorMessage).toContain("Automatic replay is blocked");
     const retry = await runtime.stream(model, { messages: [initial, first, unknown] }, { sessionId: "controlled-host" }).result();
-    expect(first.stopReason).toBe("error"); expect(first.errorMessage).toContain("MCP tool handoff");
+    expect(first.stopReason).toBe("error"); expect(first.errorMessage).toContain(disconnect);
     expect(channel.accepted).toEqual([]); expect(channel.deferred).toEqual([]);
-    expect(records).toHaveLength(1); expect(records[0]).toMatchObject({ sessionId: "controlled-host", messages: [unknown] });
-    expect(state.revoked).toBe(true); expect(state.pending).toBe(0); expect(state.live?.phase).toBe("stopped");
-    expect(retry.errorMessage).toContain("quarantined"); expect(flights).toHaveLength(sent);
+    expect(records).toHaveLength(1); expect(records[0]).toMatchObject({ sessionId: "controlled-host", messages: [unknown], reason: disconnect });
+    expect(state.revoked).toBe(true); expect(state.live?.phase).toBe("stopped");
+    expect(retry.errorMessage).toContain("quarantined"); expect(flights).toHaveLength(2);
   } finally {
     open.mockRestore();
     for (const flight of flights) flight.resolve({ stopReason: "cancelled" });
@@ -76,14 +78,14 @@ test("UNKNOWN survives branch marker removal both during and after its originati
   const channel = new LiveSteeringChannel({ async wait() {}, async take() { if (taken) return []; taken = true; return [unknown]; }, async toProvider() { return [unknown]; } });
   const first = runtime.stream(model, { messages: [initial] }, { sessionId: "in-flight-host", liveSteering: channel }).result();
   try {
-    await stopping.promise;
+    await bounded(stopping.promise, "Live UNKNOWN cleanup barrier");
     expect(records).toHaveLength(1);
     expect(runtime.syncSteeringQuarantine(records, "in-flight-host")).toBe(true);
     expect(runtime.syncSteeringQuarantine([], "in-flight-host")).toBe(true);
     const blocked = await runtime.stream(model, { messages: [unknown] }, { sessionId: "in-flight-host",
       codexCompaction: { operationId: "quarantine-fence", trigger: "manual", reason: "user_requested", phase: "standalone_turn", strategy: "memento", implementation: "responses" },
     }).result();
-    expect(blocked.errorMessage).toContain("quarantined"); expect(open).toHaveBeenCalledTimes(1);
+    expect(blocked.stopReason).toBe("error"); expect(open).toHaveBeenCalledTimes(1);
     expect(channel.accepted).toEqual([]); expect(channel.deferred).toEqual([]);
     release.resolve(); expect((await first).stopReason).toBe("error");
     const dirty = await runtime.stream(model, { messages: [initial] }, { sessionId: "in-flight-host" }).result();
@@ -189,43 +191,37 @@ test("invalid saved quarantine fails closed without opening an ACP activation", 
   } finally { open.mockRestore(); }
 });
 
-test("normal boundary steering completes its original MCP result before awaiting dependent receipt", async () => {
-  const flights: Flight[] = []; let pending = 0; let dispatched = false; let completed = 0; let revoked = 0;
-  let live: SessionController | undefined;
-  const open = spyOn(SessionController, "open").mockImplementation(async (config, _tools, callbacks = {}) => {
-    const controller = Reflect.construct(SessionController, [config, callbacks]) as SessionController;
-    const seam = controller as unknown as ControllerSeam;
-    seam.connection = { agent: { request() {
-      const flight = Promise.withResolvers<PromptResponse>(); flights.push(flight);
-      if (flights.length === 1) pending = 1;
-      return flight.promise;
-    }, async notify() {} }, close() {} };
-    controller.bridge = { beginTurn() {}, endTurn() {}, get pendingCount() { return pending; },
-      takeNext() { if (dispatched || !pending) return; dispatched = true; return { id: "original-mcp", name: "read", arguments: {} }; },
-      async complete() { completed++; pending = 0; for (const flight of flights) flight.resolve({ stopReason: "end_turn" }); },
-      async revoke() { revoked++; pending = 0; },
-    } as unknown as SessionController["bridge"];
-    controller.runner = { evidence: { version: "1.5.10", workers: [] }, async stop() { return { status: "stopped", generation: "no-generation", workers: [], errors: [] }; } } as unknown as SessionController["runner"];
-    controller.models = [{ id: model.id, name: model.name }]; controller.phase = "idle";
-    controller.selectModel = async id => { controller.selectedModel = id; }; controller.selectThinking = async () => {};
-    live = controller; return controller;
-  });
+test("preexisting UNKNOWN stays fenced while fresh committed input drains after an original MCP result", async () => {
+  const state = createBoundaryFixture();
   try {
-    const runtime = new ProviderRuntime(readConfig({}));
-    const first = await runtime.stream(model, { messages: [initial] }, { sessionId: "boundary-host" }).result();
-    expect(first.stopReason).toBe("toolUse"); expect(completed).toBe(0);
-    const boundary: UserMessage = { role: "user", content: "boundary input during original read", timestamp: 2 };
-    const response = await runtime.stream(model, { messages: [initial, first,
-      { role: "toolResult", toolCallId: "original-mcp", toolName: "read", content: [{ type: "text", text: "original actual result" }], isError: false, timestamp: 3 }, boundary,
-    ] }, { sessionId: "boundary-host" }).result();
-    expect(response.stopReason).toBe("stop"); expect(open).toHaveBeenCalledTimes(1);
-    expect(completed).toBe(1); expect(flights).toHaveLength(2); expect(revoked).toBe(0);
-    expect(live?.counters.steeringAccepted).toBe(1); expect(live?.counters.steeringUncertain).toBe(0);
-  } finally {
-    open.mockRestore(); for (const flight of flights) flight.resolve({ stopReason: "cancelled" });
-    await live?.stop(new Error("controlled boundary fixture cleanup"));
-  }
-});
+    const { owner, first, result, original } = await state.start();
+    expect(state.runtime.syncSteeringQuarantine([record], boundarySession)).toBe(true);
+    const history = [boundaryOwner, first, result, unknown];
+    const blocked = await bounded(state.stream(history), "Historical UNKNOWN alone");
+    expect(blocked.errorMessage).toContain("quarantined");
+    expect(state.completedIds).toEqual([]);
+    expect(state.controller.bridge.snapshot()).toMatchObject({ revoked: false, dispatchedCount: 1, deliveredCount: 0 });
+
+    const continuation = state.stream([...history, boundary]);
+    expect((await bounded(original, "Original HTTP result alongside UNKNOWN")).content).toEqual(result.content);
+    expect(state.steeringAttempts).toEqual([]);
+    expect(state.flights).toHaveLength(1);
+    owner.resolve({ stopReason: "end_turn" });
+    const prompt = await state.waitForPrompt(2);
+    expect(prompt.prompt.slice(1)).toEqual([
+      { type: "text", text: '\nCONVERSATION RECORD {"role":"user"}\n' }, { type: "text", text: boundary.content },
+    ]);
+    prompt.resolve({ stopReason: "end_turn" });
+    expect((await bounded(continuation, "Fresh deferred input completion")).stopReason).toBe("stop");
+    expect(state.runtime.syncSteeringQuarantine([], boundarySession)).toBe(true);
+    const retry = await bounded(state.stream(history), "Exact UNKNOWN after drain");
+    expect(retry.errorMessage).toContain("quarantined");
+    expect(state.completedIds).toEqual([result.toolCallId]);
+    expect(state.records).toEqual([]);
+    expect(state.flights).toHaveLength(2);
+    expect(state.openings).toBe(1);
+  } finally { await state.close(); }
+}, 10_000);
 
 test("false or throwing host persistence callbacks never release an unpersisted UNKNOWN", async () => {
   for (const throws of [false, true]) {

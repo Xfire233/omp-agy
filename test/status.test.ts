@@ -61,6 +61,20 @@ function host() {
   };
 }
 
+test("an event-only status host without widgets never starts background quota work", async () => {
+  const view = host();
+  Reflect.deleteProperty(view.ctx.ui, "setWidget");
+  Reflect.deleteProperty(view.ctx, "setInterval");
+  let attempts = 0;
+  const display = createStatusDisplay(() => CURRENT, { snapshot: () => UNAVAILABLE, refresh: async () => { attempts++; } });
+  display.bind(view.ctx);
+  await display.refresh();
+  expect(view.changes[0]).toContain("AGY");
+  expect(attempts).toBe(0);
+  display.dispose();
+  expect(view.changes.at(-1)).toBeUndefined();
+});
+
 
 describe("AGY status rendering", () => {
   test("keeps ACP's native denominator distinct from the actual selected OMP budget", () => {

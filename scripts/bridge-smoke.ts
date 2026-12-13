@@ -1,3 +1,4 @@
+import manifest from '../package.json';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { strict as assert } from 'node:assert';
@@ -22,7 +23,7 @@ const headers = { 'Content-Type': 'application/json', Accept: 'application/json,
 const post = (body: unknown, extra: Record<string, string> = {}) => fetch(bridge.url, {
   method: 'POST', headers: { ...headers, ...extra }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
 });
-const client = new Client({ name: 'omp-agy-acceptance-sdk', version: '0.1.0' });
+const client = new Client({ name: 'omp-agy-acceptance-sdk', version: manifest.version });
 const transport = new StreamableHTTPClientTransport(new URL(bridge.url), {
   requestInit: { headers: { Authorization: `Bearer ${bridge.token}` } },
   reconnectionOptions: { maxRetries: 0, maxReconnectionDelay: 0, initialReconnectionDelay: 0, reconnectionDelayGrowFactor: 1 },

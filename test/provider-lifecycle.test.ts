@@ -159,7 +159,7 @@ describe("provider lifecycle regressions", () => {
       const first = await runtime.stream(model, { messages: [initial] }, { sessionId: "switch" }).result();
       expect(first.stopReason).toBe("toolUse");
       const refused = await runtime.withAccountLogin(async () => "opened").catch((e: Error) => e.message);
-      expect(refused).toContain("pending work"); expect(live.stopCalls).toBe(0);
+      expect(refused).toContain("pending MCP tool result"); expect(live.stopCalls).toBe(0);
       expect((await runtime.stream(model, { messages: [initial, first, result] }, { sessionId: "switch" }).result()).stopReason).toBe("stop");
       const mounted = Promise.withResolvers<void>();
       const login = runtime.withAccountLogin(async () => { mounted.resolve(); await terminal.promise; });
@@ -171,6 +171,90 @@ describe("provider lifecycle regressions", () => {
       terminal.resolve(); await login; expect(runtime.displayState()).toBeUndefined();
     } finally { terminal.resolve(); open.mockRestore(); }
   });
+  test("verified stop clears pending work without releasing the input replay fence", async () => {
+    const live = new ControlledController(); live.tool = true;
+    const cleanup = Promise.withResolvers<void>(); const stopping = Promise.withResolvers<void>();
+    live.stop = async () => {
+      live.stopCalls++; live.phase = "stopping"; stopping.resolve(); await cleanup.promise;
+      live.pending = 0; live.revoked = true; live.phase = "stopped";
+    };
+    const open = spyOn(SessionController, "open").mockResolvedValue(live as unknown as SessionController);
+    try {
+      const runtime = new ProviderRuntime(readConfig({}));
+      const context = { messages: [initial] }; const options = { sessionId: "private-fixture-session" };
+      expect((await runtime.stream(model, context, options).result()).stopReason).toBe("toolUse");
+      expect(runtime.snapshot().loginBlockers).toEqual([{ kind: "pending_tool" }, { kind: "controller_phase", phase: "active" }]);
+      expect(() => runtime.assertLoginIdle()).toThrow(/pending MCP tool result.*\/agy-stop/);
+      const stop = runtime.stop("Explicit /agy-stop"); await stopping.promise;
+      expect(runtime.snapshot().loginBlockers).toContainEqual({ kind: "cleanup_in_progress" });
+      expect(() => runtime.assertLoginIdle()).toThrow(/cleanup.*in progress.*wait/i);
+      let launched = false;
+      const login = runtime.withAccountLogin(async () => { launched = true; return "login opened"; });
+      await Promise.resolve(); expect(launched).toBe(false);
+      cleanup.resolve(); await stop;
+      expect(runtime.snapshot()).toMatchObject({ phase: "stopped", loginBlockers: [], requiresNewInput: true });
+      expect(await login).toBe("login opened");
+      expect(live.stopCalls).toBe(1);
+      expect((await runtime.stream(model, context, options).result()).errorMessage).toContain("Automatic replay is blocked");
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally { cleanup.resolve(); open.mockRestore(); }
+  });
+
+  test("host abort while returning an MCP result retires verified cleanup instead of leaving a stale handoff", async () => {
+    const live = new ControlledController(); live.tool = true;
+    const delivering = Promise.withResolvers<void>(); const delivered = Promise.withResolvers<void>();
+    live.bridge.complete = async () => { delivering.resolve(); await delivered.promise; };
+    let stopping: Promise<void> | undefined;
+    live.stop = () => stopping ??= Promise.resolve().then(() => {
+      live.stopCalls++; live.revoked = true; live.pending = 0; live.phase = "stopped"; delivered.resolve();
+    });
+    const open = spyOn(SessionController, "open").mockImplementation(async (_config, _tools, callbacks) => {
+      live.callbacks = callbacks ?? {}; return live as unknown as SessionController;
+    });
+    try {
+      const runtime = new ProviderRuntime(readConfig({})); const signal = new AbortController();
+      const first = await runtime.stream(model, { messages: [initial] }).result();
+      const continuation = runtime.stream(model, { messages: [initial, first, result] }, { signal: signal.signal }).result();
+      await delivering.promise; signal.abort();
+      expect((await continuation).stopReason).toBe("aborted");
+      expect(runtime.snapshot()).toMatchObject({ phase: "stopped", loginBlockers: [], requiresNewInput: true });
+      expect(await runtime.withAccountLogin(async () => "login opened")).toBe("login opened");
+      expect(live.stopCalls).toBe(1);
+    } finally { delivered.resolve(); open.mockRestore(); }
+  });
+
+  test("a controller that fails between MCP handoff and continuation does not leave stale login blockers", async () => {
+    const live = new ControlledController(); live.tool = true;
+    const open = spyOn(SessionController, "open").mockImplementation(async (_config, _tools, callbacks) => {
+      live.callbacks = callbacks ?? {}; return live as unknown as SessionController;
+    });
+    try {
+      const runtime = new ProviderRuntime(readConfig({}));
+      expect((await runtime.stream(model, { messages: [initial] }).result()).stopReason).toBe("toolUse");
+      await live.fail(new Error("fixture ACP connection closed"));
+      expect(runtime.snapshot()).toMatchObject({ phase: "stopped", loginBlockers: [], requiresNewInput: true });
+      expect(await runtime.withAccountLogin(async () => "login opened")).toBe("login opened");
+      expect((await runtime.stream(model, { messages: [initial] }).result()).errorMessage).toContain("Automatic replay is blocked");
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally { open.mockRestore(); }
+  });
+
+  test("a stop without a verified stopped phase fails closed and the login error is safe", async () => {
+    const live = new ControlledController(); const privateDetail = "private-fixture-path";
+    live.stop = async () => { live.phase = "stopping"; live.failure = new Error(privateDetail); };
+    const open = spyOn(SessionController, "open").mockResolvedValue(live as unknown as SessionController);
+    try {
+      const runtime = new ProviderRuntime(readConfig({})); await runtime.stream(model, { messages: [initial] }).result();
+      await expect(runtime.stop("Explicit /agy-stop")).rejects.toThrow("cleanup_failed");
+      expect(runtime.snapshot().loginBlockers).toEqual([{ kind: "cleanup_failed" }]);
+      expect(() => runtime.assertLoginIdle()).toThrow(/cleanup.*not confirmed.*\/agy-reset/i);
+      const error = await runtime.withAccountLogin(async () => "login opened").catch((e: Error) => e.message);
+      expect(error).not.toContain(privateDetail);
+      expect((await runtime.stream(model, { messages: [{ ...initial, content: "fresh input" }] }).result()).errorMessage).toContain("cleanup_failed");
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally { open.mockRestore(); }
+  });
+
   test("discovery awaits model-specific options before cleanup and publishes only live canonical efforts", async () => {
     const controller = new ControlledController(); const discovering = Promise.withResolvers<void>();
     const options = Promise.withResolvers<AdvertisedModel[]>();
@@ -338,22 +422,6 @@ describe("provider lifecycle regressions", () => {
       expect(replay.errorMessage).toContain("Automatic replay is blocked"); expect(open).toHaveBeenCalledTimes(2); expect(rejected.beginCalls).toBe(0);
     } finally { open.mockRestore(); }
   });
-  test("host assistant -> toolResult -> accepted steering completes original MCP without rebuild or re-steer", async () => {
-    const controller = new ControlledController(); controller.tool = true; controller.holdForSteering = true;
-    const open = spyOn(SessionController, "open").mockImplementation(async (_config, _tools, callbacks) => {
-      controller.callbacks = callbacks ?? {}; return controller as unknown as SessionController;
-    });
-    try {
-      const runtime = new ProviderRuntime(readConfig({}));
-      const channel = liveSteering();
-      const first = await runtime.stream(model, { messages: [initial] }, { liveSteering: channel }).result();
-      expect(channel.accepted).toEqual([steer]);
-      expect(first.stopReason).toBe("toolUse");
-      const second = await runtime.stream(model, { messages: [initial, first, result, steer] }).result();
-      expect(second.stopReason).toBe("stop"); expect(controller.completionCalls).toBe(1);
-      expect(controller.beginCalls).toBe(1); expect(open).toHaveBeenCalledTimes(1); expect(controller.stopCalls).toBe(0);
-    } finally { open.mockRestore(); }
-  });
   test("omp-system preserves pending MCP completion and rebuilds only for a substantive prompt change", async () => {
     const original = new ControlledController(); original.tool = true;
     const replacement = new ControlledController();
@@ -432,7 +500,7 @@ describe("provider lifecycle regressions", () => {
       expect(open).toHaveBeenCalledTimes(1); expect(controller.beginCalls).toBe(1); expect(controller.completionCalls).toBe(0);
     } finally { open.mockRestore(); }
   });
-  test("failure during an image read fences the projected retry with or without newly recorded steering", async () => {
+  test("failure during an image read fences projected retries carrying unsent deferred input", async () => {
     const controller = new ControlledController(); controller.capabilities = { image: true }; controller.tool = true;
     const replacement = new ControlledController(); replacement.capabilities = { image: true };
     const begin = spyOn(replacement, "begin");
@@ -444,7 +512,6 @@ describe("provider lifecycle regressions", () => {
     controller.bridge.complete = async id => {
       expect(id).toBe(`read-${controller.completionCalls}`);
       controller.completionCalls++; controller.dispatched = false;
-      if (controller.completionCalls === 4) { controller.pending = 0; controller.activeFlights = 1; }
     };
     let opened = 0;
     const open = spyOn(SessionController, "open").mockImplementation(async (_config, _tools, callbacks) => {
@@ -460,42 +527,44 @@ describe("provider lifecycle regressions", () => {
       const reminder = new DateCwdReminderInjector();
       const prepare = (messages: Message[]) => {
         runtime.captureContextImages(messages);
-        const projected = clampProviderContextImages({ messages: convertToLlm(messages), systemPrompt: ["Fixture system prompt"] }, vision);
+        const tools = [{ name: "read", description: "Controlled image read", parameters: { type: "object", properties: {} } }];
+        const projected = clampProviderContextImages({ messages: convertToLlm(messages), systemPrompt: ["Fixture system prompt"], tools }, vision);
         return reminder.transform(projected, "2026-11-18", "C:/fixture");
       };
-      const channel = liveSteering();
-      const submit = (messages: Message[]) => runtime.stream(vision, prepare(messages), { sessionId, liveSteering: channel }).result();
+      const queued: UserMessage = { ...steer, content: "queued input during image read" };
+      const submit = (messages: Message[]) => runtime.stream(vision, prepare(messages), { sessionId }).result();
       for (let index = 0; index < 5; index++) {
         const reply = await submit(history);
         expect(reply.stopReason).toBe("toolUse");
         history.push(reply, { ...result, toolCallId: `read-${index}`,
           content: [{ type: "image", mimeType: "image/png", data: `result-image-${index}` }] });
+        if (index === 0) history.push(queued);
       }
-      expect(channel.accepted).toEqual([steer]);
+      expect(runtime.snapshot().loginBlockers).toContainEqual({ kind: "deferred_input", count: 1 });
       await controller.fail(new Error("supervisor died while OMP reads the fifth image"));
       expect(runtime.snapshot().requiresNewInput).toBe(true);
       expect(prepare(history).messages[0]!.content).toContainEqual({ type: "text", text: "[image omitted: provider image limit]" });
       const synthetic: UserMessage = { role: "user", content: "continue", timestamp: 6, synthetic: true };
-      for (const tail of [[synthetic], [steer, synthetic]]) {
+      for (const tail of [[], [synthetic]]) {
         const replay = await submit([...history, ...tail]);
         expect(replay.stopReason).toBe("error");
         expect(replay.errorMessage).toContain("Automatic replay is blocked");
         expect(open).toHaveBeenCalledTimes(1);
       }
-      const unknown: UserMessage = { role: "user", content: "unconfirmed boundary input", timestamp: 7 };
+      const unknown: UserMessage = { role: "user", content: "previously sent unconfirmed live input", timestamp: 7 };
       expect(runtime.syncSteeringQuarantine([{ version: 1, messages: [unknown], reason: "no receipt", recordedAt: 8 }], sessionId)).toBe(true);
-      expect((await submit([...history, steer, unknown])).errorMessage).toContain("quarantined");
-      const fresh: UserMessage = { ...steer, steering: false, timestamp: 9 };
-      expect((await submit([...history, steer, unknown, fresh])).stopReason).toBe("stop");
+      expect((await submit([...history, unknown])).errorMessage).toContain("quarantined");
+      const fresh: UserMessage = { ...queued, steering: false, timestamp: 9 };
+      expect((await submit([...history, unknown, fresh])).stopReason).toBe("stop");
       expect(open).toHaveBeenCalledTimes(2); expect(controller.beginCalls).toBe(1);
       expect(controller.completionCalls).toBe(4); expect(replacement.completionCalls).toBe(0);
       expect(begin).toHaveBeenCalledTimes(1);
       expect(begin.mock.calls[0]![0]).not.toContainEqual({ type: "text", text: unknown.content });
-      expect((await submit([...history, steer, unknown])).errorMessage).toContain("quarantined");
+      expect((await submit([...history, unknown])).errorMessage).toContain("quarantined");
       expect(open).toHaveBeenCalledTimes(2);
     } finally { open.mockRestore(); }
   });
-  test.each(["ordinary", "compacted"] as const)("seven image reads preserve the original MCP handlers with %s history", async history => {
+  test.each(["ordinary", "compacted", "custom-cap"] as const)("seven image reads preserve the original MCP handlers with %s history", async history => {
     const controller = new ControlledController(); controller.tool = true;
     const replacement = new ControlledController(); replacement.capabilities = { image: true };
     const completed: string[] = [];
@@ -514,7 +583,7 @@ describe("provider lifecycle regressions", () => {
     const open = spyOn(SessionController, "open").mockImplementation(async () => [controller, replacement][opened++] as unknown as SessionController);
     try {
       const runtime = new ProviderRuntime(readConfig({}));
-      const vision: Model = { ...model, input: ["text", "image"] };
+      const vision: Model = { ...model, input: ["text", "image"], imageCountBudget: history === "custom-cap" ? 2 : undefined };
       controller.capabilities = { image: true };
       const archive = { role: "compactionSummary" as const, summary: "Earlier work was compacted.", tokensBefore: 380000, timestamp: 0,
         blocks: Array.from({ length: 5 }, (_, index) => ({ type: "image" as const, mimeType: "image/png", data: `archive-${index}` })) };
@@ -851,7 +920,7 @@ describe("provider lifecycle regressions", () => {
       expect(open).toHaveBeenCalledTimes(2);
     } finally { open.mockRestore(); }
   });
-  test("steering on a reused activation extends the current session attempt's checkpoint array", async () => {
+  test("receipted tool-free live steering extends the reused activation's current attempt fence", async () => {
     const controller = new ControlledController();
     const open = spyOn(SessionController, "open").mockImplementation(async (_config, _tools, callbacks) => {
       controller.callbacks = callbacks ?? {}; return controller as unknown as SessionController;
@@ -860,12 +929,17 @@ describe("provider lifecycle regressions", () => {
       const runtime = new ProviderRuntime(readConfig({}));
       const first = await runtime.stream(model, { messages: [initial] }, { sessionId: "A" }).result();
       const followup: UserMessage = { ...initial, content: "second explicit A task" };
-      controller.holdForSteering = true; controller.tool = true;
+      controller.holdForSteering = true;
+      const confirmed = Promise.withResolvers<void>();
+      controller.steer = async (_prompt, receipt) => { receipt?.onReceived?.(); confirmed.resolve(); };
       const channel = liveSteering();
-      const second = await runtime.stream(model, { messages: [initial, first, followup] }, { sessionId: "A", liveSteering: channel }).result();
+      const second = runtime.stream(model, { messages: [initial, first, followup] }, { sessionId: "A", liveSteering: channel }).result();
+      await confirmed.promise;
       expect(channel.accepted).toEqual([steer]);
-      expect(second.stopReason).toBe("toolUse"); await runtime.stop("cancel second A attempt");
-      const replay = await runtime.stream(model, { messages: [initial, first, followup, second, result, steer] }, { sessionId: "A" }).result();
+      await runtime.stop("cancel second A attempt");
+      const reply = await second;
+      expect(reply.stopReason).toBe("aborted");
+      const replay = await runtime.stream(model, { messages: [initial, first, followup, reply, steer] }, { sessionId: "A" }).result();
       expect(replay.errorMessage).toContain("Automatic replay is blocked"); expect(open).toHaveBeenCalledTimes(1);
     } finally { open.mockRestore(); }
   });
